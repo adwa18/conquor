@@ -1,0 +1,19 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "declaration": false,
+    "declarationMap": false,
+    "composite": false,
+    "baseUrl": ".",
+    "paths": {
+      "@conquor/shared": ["../../packages/shared/dist/index.d.ts"],
+      "@conquor/engine": ["../../packages/engine/dist/index.d.ts"],
+      "@conquor/wallet": ["../../packages/wallet/dist/index.d.ts"],
+      "@conquor/fraud": ["../../packages/fraud/dist/index.d.ts"],
+      "@conquor/replay": ["../../packages/replay/dist/index.d.ts"]
+    }
+  },
+  "include": ["src/**/*"]
+}

@@ -1,0 +1,354 @@
+// prisma/schema.prisma
+// Conquor Platform - Final Production Schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum RoomState {
+  WAITING
+  COUNTDOWN
+  LOCKED
+  PLAYING
+  RESULTS
+}
+
+enum RoomVisibility {
+  PUBLIC
+  PRIVATE
+}
+
+enum MatchState {
+  DEALING
+  IN_PROGRESS
+  FINISHED
+  CANCELLED
+}
+
+enum PlayerStatus {
+  ACTIVE
+  DISCONNECTED
+  FORFEITED
+}
+
+enum TransactionType {
+  DEPOSIT
+  WITHDRAWAL
+  STAKE
+  REFUND
+  PAYOUT
+  COMMISSION
+  ADJUSTMENT
+  RESERVE_CONTRIBUTION
+}
+
+enum TransactionStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum MoveType {
+  DRAW
+  DISCARD
+  MELD
+  CALL_JOKER
+  REPLACE_JOKER
+  CLAIM_BOTTOM
+  DECLARE_OPEN
+  DECLARE_WIN
+  FORFEIT
+  AUTO_DISCARD
+  TIMER_EXPIRE
+}
+
+enum CalledJokerRule {
+  SAME
+  ONE_UP
+  TWO_UP
+  ONE_DOWN
+  TWO_DOWN
+  SAME_OPPOSITE
+  ONE_UP_OPPOSITE
+  TWO_UP_OPPOSITE
+  ONE_DOWN_OPPOSITE
+  TWO_DOWN_OPPOSITE
+}
+
+enum WinType {
+  NORMAL
+  JOKER_FINISH
+  CALLED_JOKER_FINISH
+  DOBE
+  STREAK_BONUS
+}
+
+enum MeldType {
+  THRICE
+  QUATRICE
+  SEQUENCE
+  DOBE_COMPONENT
+  OTHER
+}
+
+model User {
+  id           String    @id @default(uuid())
+  telegramId   String    @unique
+  username     String?
+  firstName    String?
+  lastName     String?
+  photoUrl     String?
+  rating       Int       @default(1000)
+  fraudScore   Float     @default(0)
+  isBanned     Boolean   @default(false)
+  isAdmin      Boolean   @default(false)
+  referralCode String?   @unique
+  referredById String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  deletedAt    DateTime?
+
+  wallet        Wallet?
+  matchPlayers  MatchPlayer[]
+  transactions  WalletTransaction[]
+  fraudEvents   FraudEvent[]
+  notifications Notification[]
+  auditLogs     AuditLog[]
+  queueEntries  RoomQueue[]
+  referredUsers User[]    @relation("UserReferrals")
+  referredBy    User?     @relation("UserReferrals", fields: [referredById], references: [id])
+}
+
+model Wallet {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  balance   Decimal  @db.Decimal(14, 2) @default(0)
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id])
+}
+
+model WalletTransaction {
+  id            String            @id @default(uuid())
+  userId        String
+  type          TransactionType
+  amount        Decimal           @db.Decimal(14, 2)
+  balanceBefore Decimal           @db.Decimal(14, 2)
+  balanceAfter  Decimal           @db.Decimal(14, 2)
+  reference     String?
+  status        TransactionStatus @default(COMPLETED)
+  createdAt     DateTime          @default(now())
+  deletedAt     DateTime?
+  user          User              @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt])
+}
+
+model Room {
+  id         String         @id @default(uuid())
+  stake      Int
+  status     RoomState      @default(WAITING)
+  visibility RoomVisibility @default(PUBLIC)
+  maxPlayers Int            @default(4)
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+  deletedAt  DateTime?
+
+  matches Match[]
+  queue   RoomQueue[]
+  streak  RoomStreak?
+}
+
+model RoomQueue {
+  id       String   @id @default(uuid())
+  roomId   String
+  userId   String
+  position Int
+  joinedAt DateTime @default(now())
+  room     Room     @relation(fields: [roomId], references: [id])
+  user     User     @relation(fields: [userId], references: [id])
+
+  @@unique([roomId, userId])
+  @@index([roomId, position])
+}
+
+model RoomStreak {
+  id             String   @id @default(uuid())
+  roomId         String   @unique
+  holderUserId   String?
+  wins           Int      @default(0)
+  playerSnapshot Json?
+  updatedAt      DateTime @updatedAt
+  room           Room     @relation(fields: [roomId], references: [id])
+}
+
+model Match {
+  id                  String           @id @default(uuid())
+  roomId              String
+  gameNumber          Int              @default(1)
+  status              MatchState       @default(DEALING)
+  deckSeed            String?
+  serverSeedHash      String?
+  serverSeed          String?
+  shuffleProof        String?
+  bottomCard          String?
+  calledJoker         String?
+  calledJokerRule     CalledJokerRule?
+  currentTurnPlayerId String?
+  pot                 Decimal          @db.Decimal(14, 2) @default(0)
+  houseCommission     Decimal          @db.Decimal(14, 2) @default(0)
+  winnerId            String?
+  winType             WinType?
+  multiplier          Int              @default(1)
+  startedAt           DateTime?
+  finishedAt          DateTime?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+  deletedAt           DateTime?
+
+  room                Room                 @relation(fields: [roomId], references: [id])
+  players             MatchPlayer[]
+  moves               Move[]
+  melds               MatchMeld[]
+  settlement          Settlement?
+  replay              Replay?
+  snapshot            MatchSnapshot?
+  winValidation       WinValidation?
+  reserveTransactions ReserveTransaction[]
+}
+
+model MatchPlayer {
+  id         String       @id @default(uuid())
+  matchId    String
+  userId     String
+  seat       Int
+  hand       String[]
+  isOpen     Boolean      @default(false)
+  isDobe     Boolean      @default(false)
+  status     PlayerStatus @default(ACTIVE)
+  finalScore Int?
+  joinedAt   DateTime     @default(now())
+  match      Match        @relation(fields: [matchId], references: [id])
+  user       User         @relation(fields: [userId], references: [id])
+
+  @@unique([matchId, userId])
+  @@unique([matchId, seat])
+}
+
+model Move {
+  id        String   @id @default(uuid())
+  matchId   String
+  userId    String
+  type      MoveType
+  payload   Json
+  createdAt DateTime @default(now())
+  match     Match    @relation(fields: [matchId], references: [id])
+
+  @@index([matchId, createdAt])
+}
+
+model MatchMeld {
+  id        String   @id @default(uuid())
+  matchId   String
+  userId    String
+  cards     String[]
+  type      MeldType
+  isHidden  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  match     Match    @relation(fields: [matchId], references: [id])
+}
+
+model Settlement {
+  id                  String   @id @default(uuid())
+  matchId             String   @unique
+  potAmount           Decimal  @db.Decimal(14, 2)
+  houseCut            Decimal  @db.Decimal(14, 2)
+  payoutAmount        Decimal  @db.Decimal(14, 2)
+  multiplier          Int
+  reserveContribution Decimal  @db.Decimal(14, 2) @default(0)
+  createdAt           DateTime @default(now())
+  match               Match    @relation(fields: [matchId], references: [id])
+}
+
+model MatchSnapshot {
+  id        String   @id @default(uuid())
+  matchId   String   @unique
+  state     Json
+  createdAt DateTime @default(now())
+  match     Match    @relation(fields: [matchId], references: [id])
+}
+
+model WinValidation {
+  id              String   @id @default(uuid())
+  matchId         String   @unique
+  openingValid    Boolean
+  jokerValid      Boolean
+  bottomCardValid Boolean
+  dobeValid       Boolean
+  discardValid    Boolean
+  fullReport      Json
+  createdAt       DateTime @default(now())
+  match           Match    @relation(fields: [matchId], references: [id])
+}
+
+model Replay {
+  id        String   @id @default(uuid())
+  matchId   String   @unique
+  data      Json
+  createdAt DateTime @default(now())
+  match     Match    @relation(fields: [matchId], references: [id])
+}
+
+model FraudEvent {
+  id         String   @id @default(uuid())
+  userId     String
+  category   String
+  scoreAdded Float
+  details    Json?
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt])
+}
+
+model Notification {
+  id        String    @id @default(uuid())
+  userId    String
+  type      String
+  title     String?
+  body      String?
+  payload   Json?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id])
+
+  @@index([userId, readAt])
+}
+
+model ReserveTransaction {
+  id        String   @id @default(uuid())
+  matchId   String?
+  amount    Decimal  @db.Decimal(14, 2)
+  reason    String
+  createdAt DateTime @default(now())
+  match     Match?   @relation(fields: [matchId], references: [id])
+}
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  userId    String?
+  action    String
+  details   Json?
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+  user      User?    @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt])
+  @@index([action, createdAt])
+}

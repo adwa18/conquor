@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "baseUrl": ".",
+    "paths": {
+      "@conquor/shared": ["../shared/dist/index.d.ts"],
+      "@conquor/engine": ["../engine/dist/index.d.ts"]
+    }
+  },
+  "include": ["src/**/*"]
+}

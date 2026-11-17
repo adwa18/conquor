@@ -1,0 +1,133 @@
+import { describe, it, expect } from "vitest";
+import { TurnPhase, MatchState, CalledJokerRule } from "@conquor/shared";
+import { initGame } from "../src/game.js";
+import {
+  drawFromDeck,
+  drawFromDiscard,
+  drawBottomCard,
+  discard,
+  autoDiscard,
+  forfeit,
+  replaceJoker,
+} from "../src/actions.js";
+import type { GameCard, GameMeld } from "../src/types.js";
+
+describe("Game Actions & State Flow", () => {
+  const players = [
+    { userId: "user-1", username: "Player 1" },
+    { userId: "user-2", username: "Player 2" },
+  ];
+
+  it("initGame initializes 2-player game with correct hand sizes", () => {
+    const game = initGame({
+      matchId: "m1",
+      roomId: "r1",
+      players,
+      stake: 100,
+      calledJokerRule: CalledJokerRule.ONE_UP,
+      seed: "fixed-seed-1",
+    });
+
+    expect(game.status).toBe(MatchState.IN_PROGRESS);
+    expect(game.players.length).toBe(2);
+    // Player 1 (first player) gets 14 cards
+    expect(game.players[0]!.hand.length).toBe(14);
+    // Player 2 gets 13 cards
+    expect(game.players[1]!.hand.length).toBe(13);
+    // Bottom card revealed
+    expect(game.bottomCard).not.toBeNull();
+    // Called joker calculated
+    expect(game.calledJokerCode).not.toBeNull();
+  });
+
+  it("discard advances turn to next player in DRAW phase", () => {
+    const game = initGame({
+      matchId: "m1",
+      roomId: "r1",
+      players,
+      stake: 100,
+      seed: "fixed-seed-2",
+    });
+
+    const p1 = game.players[0]!;
+    const cardToDiscard = p1.hand[0]!;
+
+    const res = discard(game, p1.userId, cardToDiscard.id);
+    expect(res.success).toBe(true);
+
+    const nextState = res.newState!;
+    expect(nextState.currentTurnUserId).toBe(players[1]!.userId);
+    expect(nextState.turnPhase).toBe(TurnPhase.DRAW);
+    expect(nextState.discardPile.length).toBe(1);
+    expect(nextState.discardPile[0]!.id).toBe(cardToDiscard.id);
+  });
+
+  it("drawFromDeck gives top card and moves to ACTION phase", () => {
+    const game = initGame({
+      matchId: "m1",
+      roomId: "r1",
+      players,
+      stake: 100,
+      seed: "fixed-seed-3",
+    });
+
+    // p1 discards to pass to p2
+    const p1 = game.players[0]!;
+    const discardRes = discard(game, p1.userId, p1.hand[0]!.id);
+    const p2State = discardRes.newState!;
+
+    const p2 = p2State.players[1]!;
+    const initialHandCount = p2.hand.length;
+
+    const drawRes = drawFromDeck(p2State, p2.userId);
+    expect(drawRes.success).toBe(true);
+    expect(drawRes.newState!.turnPhase).toBe(TurnPhase.ACTION);
+    expect(drawRes.newState!.players[1]!.hand.length).toBe(initialHandCount + 1);
+  });
+
+  it("Rule 20: drawBottomCard allowed for closed player, forbidden for open player", () => {
+    const game = initGame({
+      matchId: "m1",
+      roomId: "r1",
+      players,
+      stake: 100,
+      seed: "fixed-seed-4",
+    });
+
+    // Pass turn to p2
+    const p1 = game.players[0]!;
+    const p2State = discard(game, p1.userId, p1.hand[0]!.id).newState!;
+    const p2 = p2State.players[1]!;
+
+    // p2 is closed: can draw bottom card
+    const bottomRes = drawBottomCard(p2State, p2.userId);
+    expect(bottomRes.success).toBe(true);
+    expect(bottomRes.newState!.bottomCard).toBeNull();
+
+    // Now test with an open player
+    const openP2State = {
+      ...p2State,
+      players: p2State.players.map((p) =>
+        p.userId === p2.userId ? { ...p, isOpen: true } : p
+      ),
+    };
+    const openBottomRes = drawBottomCard(openP2State, p2.userId);
+    expect(openBottomRes.success).toBe(false);
+    expect(openBottomRes.error).toContain("Open players are not eligible");
+  });
+
+  it("forfeit awards win immediately if only 1 player remains", () => {
+    const game = initGame({
+      matchId: "m1",
+      roomId: "r1",
+      players,
+      stake: 100,
+      seed: "fixed-seed-5",
+    });
+
+    const forfeitRes = forfeit(game, players[0]!.userId);
+    expect(forfeitRes.success).toBe(true);
+    expect(forfeitRes.newState!.status).toBe(MatchState.FINISHED);
+    expect(forfeitRes.newState!.winnerId).toBe(players[1]!.userId);
+  });
+});
