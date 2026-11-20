@@ -21,6 +21,7 @@ import {
   RoomState,
   TurnPhase,
   MatchState,
+  PlayerStatus,
   CalledJokerRule,
   type MatchPublicState,
   type PublicPlayerView,
@@ -72,6 +73,21 @@ export function setupGameSocket(io: Server): void {
     // ── join_room ────────────────────────────────────────────────────────────
     socket.on("join_room", async (data: { roomId: string }) => {
       const { roomId } = data;
+      const targetRoom = roomManager.getRoom(roomId);
+      if (!targetRoom) {
+        socket.emit("error_message", { message: "Room not found" });
+        return;
+      }
+
+      // Rule: Player wallet must have >= 2x stake to join (advance reserve protection)
+      const balance = await walletService.getBalance(user.userId).catch(() => 0);
+      if (balance < targetRoom.stake * 2) {
+        socket.emit("error_message", {
+          message: `Insufficient balance: You need at least 2x the stake (${targetRoom.stake * 2} ETB) in your wallet to join this room.`,
+        });
+        return;
+      }
+
       const joinRes = roomManager.joinRoom(roomId, {
         userId: user.userId,
         username: user.username,
@@ -116,6 +132,44 @@ export function setupGameSocket(io: Server): void {
           }
         }, Math.max(remaining, 0));
         countdownTimers.set(roomId, timer);
+      }
+    });
+
+    // ── leave_room ───────────────────────────────────────────────────────────
+    socket.on("leave_room", async () => {
+      if (!currentRoomId) return;
+      const room = roomManager.getRoom(currentRoomId);
+      if (!room) return;
+
+      if (room.status === RoomState.WAITING || room.status === RoomState.COUNTDOWN) {
+        const prevCount = room.players.length;
+        roomManager.leaveRoom(currentRoomId, user.userId);
+        if (room.players.length !== prevCount) roomManager.resetStreak(currentRoomId);
+        io.to(currentRoomId).emit("room_updated", {
+          roomId: room.id,
+          status: room.status,
+          players: room.players.map((p) => ({ userId: p.userId, username: p.username })),
+        });
+        socket.leave(currentRoomId);
+        currentRoomId = null;
+      } else if (room.status === RoomState.PLAYING && room.activeGame) {
+        // Player voluntarily leaving mid-match -> forfeit immediately!
+        const forfeitRes = forfeit(room.activeGame, user.userId);
+        if (forfeitRes.success && forfeitRes.newState) {
+          room.activeGame = forfeitRes.newState;
+          socket.leave(currentRoomId);
+          currentRoomId = null;
+          sendGameState(io, room);
+          io.to(room.id).emit("player_forfeited", {
+            userId: user.userId,
+            message: `Player ${user.username || user.userId} left the game and forfeited their stake.`,
+          });
+          if (room.activeGame.status === MatchState.FINISHED) {
+            await finishMatch(io, room);
+          } else {
+            resetTurnTimer(io, room);
+          }
+        }
       }
     });
 
@@ -191,12 +245,21 @@ export function setupGameSocket(io: Server): void {
         // ── DISCARD ───────────────────────────────────────────────────────────
         case MoveType.DISCARD: {
           const player = state.players.find((p) => p.userId === user.userId);
-          // Rule 17 safety: if closed player has unopened drawn discard, block
+          // Rule 17: If closed player drew from discard but did not meld >=41 pts,
+          // automatically return the card to the top of the discard pile, reset to DRAW phase & reset timer
           if (player && player.unopenedDrawnDiscardCard && !player.isOpen) {
-            socket.emit("error_message", {
-              message: "Rule 17: You must open (41+ pts) this turn because you drew from the discard pile.",
-            });
-            return;
+            const revertRes = revertDrawnDiscard(state, user.userId);
+            if (revertRes.success && revertRes.newState) {
+              room.activeGame = revertRes.newState;
+              clearRule17Timer(room.id);
+              sendGameState(io, room);
+              io.to(room.id).emit("rule17_reverted", {
+                userId: user.userId,
+                message: "Discard card automatically returned to discard pile (did not open 41+ pts). Other draw options now available.",
+              });
+              resetTurnTimer(io, room);
+              return;
+            }
           }
           res = discard(state, user.userId, payload.cardId);
           if (res.success) clearRule17Timer(room.id);
@@ -328,6 +391,7 @@ export function setupGameSocket(io: Server): void {
 /**
  * Locks stakes atomically (rollback on failure), then starts the game.
  * Requires wallet balance ≥ 2× stake (Rule: player must have 2× stake reserved).
+ * Locks 2x stake (1x pot stake + 1x advance reserve deposit) to prevent forfeit/leave exploits.
  */
 async function startMatchForRoom(io: Server, room: GameRoom): Promise<void> {
   // Clear countdown timer
@@ -338,32 +402,32 @@ async function startMatchForRoom(io: Server, room: GameRoom): Promise<void> {
 
   const lockedFor: string[] = [];
   const stake = room.stake;
+  const totalLockPerPlayer = (stake * 2) as any;
 
   // 1. Check 2× balance and lock atomically with rollback
   for (const p of room.players) {
-    // 2× stake check
     const balance = await walletService.getBalance(p.userId).catch(() => 0);
     if (balance < stake * 2) {
       io.to(room.id).emit("error_message", {
-        message: `Player ${p.username || p.userId} needs ≥ 2× stake (${stake * 2} ETB) to join. Match cancelled.`,
+        message: `Player ${p.username || p.userId} needs ≥ 2× stake (${stake * 2} ETB) in wallet. Match cancelled.`,
       });
       // Rollback all already-locked stakes
       for (const lockedUserId of lockedFor) {
-        await walletService.refundStake(lockedUserId, stake, room.id).catch(() => {});
+        await walletService.refundStake(lockedUserId, totalLockPerPlayer, room.id).catch(() => {});
       }
       room.status = RoomState.WAITING;
       return;
     }
 
     try {
-      await walletService.lockStake(p.userId, stake, room.id);
+      await walletService.lockStake(p.userId, totalLockPerPlayer, room.id);
       lockedFor.push(p.userId);
     } catch (err: any) {
       io.to(room.id).emit("error_message", {
         message: `Failed to lock stake for ${p.username || p.userId}. Match cancelled.`,
       });
       for (const lockedUserId of lockedFor) {
-        await walletService.refundStake(lockedUserId, stake, room.id).catch(() => {});
+        await walletService.refundStake(lockedUserId, totalLockPerPlayer, room.id).catch(() => {});
       }
       room.status = RoomState.WAITING;
       return;
@@ -538,6 +602,21 @@ async function finishMatch(io: Server, room: GameRoom): Promise<void> {
     multiplier: effectiveMultiplier,
     participantUserIds: game.players.map((p) => p.userId),
   });
+
+  // Refund winner's 1x advance reserve deposit
+  await walletService.refundStake(winnerUserId, game.stake, game.matchId).catch(() => {});
+
+  // Handle advance reserve deposit for remaining players:
+  // - If 1x win: non-forfeited active losers are refunded their 1x advance deposit (they only lose 1x bet).
+  // - If 2x win: advance deposit is consumed (losers lose 2x bet, funding the 2x payout / reserve).
+  // - Forfeited players: advance deposit is NEVER refunded (they lose 2x, preventing rage-quit / streak-dodge abuse).
+  if (effectiveMultiplier === 1) {
+    for (const p of game.players) {
+      if (p.userId !== winnerUserId && p.status !== PlayerStatus.FORFEITED) {
+        await walletService.refundStake(p.userId, game.stake, game.matchId).catch(() => {});
+      }
+    }
+  }
 
   room.status = RoomState.RESULTS;
   room.previousWinnerUserId = winnerUserId;
