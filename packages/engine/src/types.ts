@@ -40,6 +40,8 @@ export interface PlayerState {
   hasOpenedThisTurn: boolean;
   hasDrawnThisTurn: boolean;
   hasDiscardedThisTurn: boolean;
+  unopenedDrawnDiscardCard: GameCard | null; // Track discard pickup for closed player (Rule 17)
+  consecutiveTimeouts: number; // 2 consecutive timeouts = automatic forfeit
 }
 
 export interface GameState {
@@ -71,6 +73,11 @@ export interface GameState {
 
   winnerId: string | null;
   winType: WinType | null;
+
+  deckSeed?: string;
+  serverSeed?: string;
+  serverSeedHash?: string;
+  shuffleProof?: string;
 }
 
 export interface ActionResult {

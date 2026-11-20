@@ -7,7 +7,7 @@ import {
   type CardCode,
 } from "@conquor/shared";
 import type { GameCard, GameState, PlayerState } from "./types.js";
-import { createDeck, shuffleDeck } from "./deck.js";
+import { createDeck, shuffleDeck, generateProvableShuffleSeeds } from "./deck.js";
 import { resolveCalledJoker } from "./joker.js";
 import { calculatePot } from "./settlement.js";
 
@@ -35,8 +35,10 @@ export function initGame(params: {
     throw new Error("Conquor requires 2 to 4 players");
   }
 
+  const provable = generateProvableShuffleSeeds(params.seed);
+  const deckSeed = params.seed || provable.deckSeed;
   const rawDeck = createDeck(playerCount);
-  const deck = shuffleDeck(rawDeck, params.seed);
+  const deck = shuffleDeck(rawDeck, deckSeed);
 
   // Determine starting player: previous winner or seat 0
   let firstPlayerIdx = 0;
@@ -62,11 +64,18 @@ export function initGame(params: {
       hasOpenedThisTurn: false,
       hasDrawnThisTurn: isFirst,
       hasDiscardedThisTurn: false,
+      unopenedDrawnDiscardCard: null,
+      consecutiveTimeouts: 0,
     };
   });
 
   // Reveal bottom card and place face-up at bottom of deck (Rule 11)
-  const bottomCard = deck.pop() || null;
+  // If printed joker, place in middle of deck and redraw bottom card
+  let bottomCard = deck.pop() || null;
+  while (bottomCard && bottomCard.isPrintedJoker && deck.length > 0) {
+    deck.unshift(bottomCard);
+    bottomCard = deck.pop() || null;
+  }
   const calledRule = params.calledJokerRule || CalledJokerRule.SAME;
   const calledJokerCode: CardCode | null = bottomCard
     ? resolveCalledJoker(bottomCard, calledRule)
@@ -107,6 +116,11 @@ export function initGame(params: {
 
     winnerId: null,
     winType: null,
+
+    deckSeed,
+    serverSeed: provable.serverSeed,
+    serverSeedHash: provable.serverSeedHash,
+    shuffleProof: provable.shuffleProof,
   };
 }
 
@@ -126,12 +140,15 @@ export function advanceTurn(state: GameState): GameState {
 
   const nextPlayer = state.players[nextIdx]!;
 
-  // Reset per-turn flags for players
+  // Reset per-turn flags for all players; reset consecutiveTimeouts for the player who just completed their turn
   const updatedPlayers = state.players.map((p) => ({
     ...p,
     hasOpenedThisTurn: false,
     hasDrawnThisTurn: false,
     hasDiscardedThisTurn: false,
+    unopenedDrawnDiscardCard: null,
+    // Reset timeout counter for the player who successfully completed their turn
+    consecutiveTimeouts: p.userId === state.currentTurnUserId ? 0 : p.consecutiveTimeouts,
   }));
 
   return {

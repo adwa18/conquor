@@ -76,9 +76,10 @@ export function drawFromDeck(state: GameState, userId: string): ActionResult {
 /**
  * 2. DRAW FROM DISCARD PILE
  * Rule 15, 16, 17, 29:
- * Open players can freely draw from discard pile.
- * Closed players may take top discard ONLY if they successfully open during the same turn
- * (or complete Dobe immediately).
+ * Any active player may take the top discard card.
+ * For CLOSED players the card is tracked in `unopenedDrawnDiscardCard`.
+ * If the closed player fails to open (41+ pts) before discarding, the socket
+ * layer calls `revertDrawnDiscard()` to push the card back and reset the timer.
  */
 export function drawFromDiscard(state: GameState, userId: string): ActionResult {
   const player = getActivePlayer(state, userId);
@@ -96,7 +97,13 @@ export function drawFromDiscard(state: GameState, userId: string): ActionResult 
 
   const updatedPlayers = state.players.map((p) =>
     p.userId === userId
-      ? { ...p, hand: updatedHand, hasDrawnThisTurn: true }
+      ? {
+          ...p,
+          hand: updatedHand,
+          hasDrawnThisTurn: true,
+          // Track the card for closed-player Rule 17 enforcement
+          unopenedDrawnDiscardCard: !p.isOpen ? card : null,
+        }
       : p
   );
 
@@ -111,6 +118,46 @@ export function drawFromDiscard(state: GameState, userId: string): ActionResult 
       drawnSourceThisTurn: "DISCARD",
     },
     events: [{ type: "CARD_DRAWN", userId, source: "DISCARD", card: card.code }],
+  };
+}
+
+/**
+ * 2b. REVERT DRAWN DISCARD (Rule 17 auto-revert)
+ * Called by the socket layer when a closed player drew from discard but failed
+ * to open (41+ pts) within the timer window.
+ * The card returns to the top of the discard pile and the player's turn
+ * phase resets to DRAW so they can choose another draw source.
+ */
+export function revertDrawnDiscard(state: GameState, userId: string): ActionResult {
+  const player = state.players.find((p) => p.userId === userId);
+  if (!player) return { success: false, error: "Player not found" };
+  if (player.isOpen) return { success: false, error: "Player is already open — revert not applicable" };
+
+  const card = player.unopenedDrawnDiscardCard;
+  if (!card) return { success: false, error: "No tracked drawn-discard card to revert" };
+
+  // Remove the card from hand
+  const newHand = player.hand.filter((c) => c.id !== card.id);
+  // Push it back to the top of the discard pile
+  const newDiscardPile = [...state.discardPile, card];
+
+  const updatedPlayers = state.players.map((p) =>
+    p.userId === userId
+      ? { ...p, hand: newHand, hasDrawnThisTurn: false, unopenedDrawnDiscardCard: null }
+      : p
+  );
+
+  return {
+    success: true,
+    newState: {
+      ...state,
+      players: updatedPlayers,
+      discardPile: newDiscardPile,
+      turnPhase: TurnPhase.DRAW, // Reset so player can pick another draw source
+      drawnCardThisTurn: null,
+      drawnSourceThisTurn: null,
+    },
+    events: [],
   };
 }
 
@@ -426,11 +473,12 @@ export function discard(state: GameState, userId: string, cardId: string): Actio
     return { success: false, error: "Cannot discard in current phase" };
   }
 
-  // Check Rule 17: closed player took discard pile top -> MUST have opened this turn
-  if (state.drawnSourceThisTurn === "DISCARD" && !player.isOpen) {
+  // Rule 17: If closed player drew from discard AND still hasn't opened, block discard.
+  // The socket layer should call revertDrawnDiscard() first; this is a safety net.
+  if (player.unopenedDrawnDiscardCard && !player.isOpen) {
     return {
       success: false,
-      error: "Rule 17 violation: Closed player drew from discard pile but did not open with 41+ points",
+      error: "Rule 17: You drew from the discard pile without opening — the card will be returned. Open first (41+ pts) or the card reverts automatically.",
     };
   }
 
@@ -499,6 +547,7 @@ export function autoDiscard(state: GameState, userId: string): ActionResult {
 /**
  * 9. DECLARE NORMAL WIN
  * Rule 24: Legal hand + final discard.
+ * Open players with ≤2 cards remaining may extend table melds instead of forming new ones.
  */
 export function declareWin(
   state: GameState,
@@ -506,6 +555,7 @@ export function declareWin(
   params: {
     finalDiscardId: string;
     newMeldsToLay?: string[][];
+    tableMeldExtensions?: Array<{ meldId: string; cardIds: string[] }>;
     isStreakWin?: boolean;
   }
 ): ActionResult {
@@ -535,12 +585,28 @@ export function declareWin(
     }
   }
 
-  // Validate winning hand: all cards except final discard must be in valid melds
+  // Resolve table meld extensions (open player endgame: 1-2 cards left)
+  const tableMeldExt: Array<{ meldId: string; cards: GameCard[] }> = [];
+  if (params.tableMeldExtensions) {
+    for (const ext of params.tableMeldExtensions) {
+      const cards: GameCard[] = [];
+      for (const id of ext.cardIds) {
+        const c = handCardsMap.get(id);
+        if (!c) return { success: false, error: `Extension card ${id} not found in player hand` };
+        cards.push(c);
+      }
+      tableMeldExt.push({ meldId: ext.meldId, cards });
+    }
+  }
+
+  // Validate winning hand: all cards except final discard must be legally melded
   const validation = validateWinningHand(
     player.hand,
     finalDiscardCard,
     newMeldsCards,
-    state.calledJokerCode
+    state.calledJokerCode,
+    state.melds,       // pass table melds for extension validation
+    tableMeldExt
   );
 
   if (!validation.valid) {
@@ -638,13 +704,21 @@ export function declareDobeWin(
 /**
  * 11. FORFEIT
  * Rule 38: Failure to reconnect or intentional surrender results in forfeit.
+ * - Forfeited player's hand cards → pushed to BOTTOM of discard pile (melds remain on table).
+ * - Stakes stay in pot (no refund), so 2× loss remains possible.
+ * - If <2 active players remain after forfeit, the last active player wins.
+ * - Forfeit win multiplier: 1× base (streak bonus can still apply if applicable).
  */
 export function forfeit(state: GameState, userId: string): ActionResult {
   const player = state.players.find((p) => p.userId === userId);
   if (!player) return { success: false, error: "Player not found" };
 
+  // Move hand cards to the BOTTOM of the discard pile (reversed so last card is lowest)
+  const cardsToBottom = [...player.hand].reverse();
+  const newDiscardPile = [...cardsToBottom, ...state.discardPile];
+
   const updatedPlayers = state.players.map((p) =>
-    p.userId === userId ? { ...p, status: PlayerStatus.FORFEITED } : p
+    p.userId === userId ? { ...p, status: PlayerStatus.FORFEITED, hand: [] } : p
   );
 
   const activePlayers = updatedPlayers.filter((p) => p.status === PlayerStatus.ACTIVE);
@@ -652,11 +726,13 @@ export function forfeit(state: GameState, userId: string): ActionResult {
   let nextState: GameState = {
     ...state,
     players: updatedPlayers,
+    discardPile: newDiscardPile,
+    // Note: state.melds keeps forfeited player's melds on table (intentional)
   };
 
   const events: GameEvent[] = [{ type: "PLAYER_FORFEITED", userId }];
 
-  // If only 1 player remains, they automatically win!
+  // If only 1 player remains, they automatically win
   if (activePlayers.length === 1) {
     const winner = activePlayers[0]!;
     nextState = {
@@ -674,7 +750,7 @@ export function forfeit(state: GameState, userId: string): ActionResult {
       finalDiscard: "NONE",
     });
   } else if (state.currentTurnUserId === userId) {
-    // If the forfeiting player was active, advance turn
+    // If the forfeiting player was the active turn holder, advance turn
     nextState = advanceTurn(nextState);
     events.push({ type: "TURN_ADVANCED", nextUserId: nextState.currentTurnUserId! });
   }

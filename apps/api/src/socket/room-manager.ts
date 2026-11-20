@@ -13,6 +13,11 @@ export interface ConnectedPlayer {
   isReady: boolean;
 }
 
+export interface StreakData {
+  holderUserId: string | null;
+  consecutiveWins: number; // resets after bonus at 3
+}
+
 export interface GameRoom {
   id: string;
   stake: StakeAmount;
@@ -25,6 +30,10 @@ export interface GameRoom {
   countdownEndsAt: number | null;
   activeGame: GameState | null;
   previousWinnerUserId: string | null;
+  /** Called-Joker rule chosen by the previous match winner (applied to next match). */
+  nextCalledJokerRule: CalledJokerRule;
+  /** Streak tracking for Rules 32-33. */
+  streak: StreakData;
 }
 
 export class RoomManager {
@@ -48,6 +57,8 @@ export class RoomManager {
       countdownEndsAt: null,
       activeGame: null,
       previousWinnerUserId: null,
+      nextCalledJokerRule: CalledJokerRule.SAME,
+      streak: { holderUserId: null, consecutiveWins: 0 },
     };
     this.rooms.set(id, room);
     return room;
@@ -139,11 +150,44 @@ export class RoomManager {
       })),
       stake: room.stake,
       previousWinnerUserId: room.previousWinnerUserId,
-      calledJokerRule: calledJokerRule || CalledJokerRule.SAME,
+      calledJokerRule: calledJokerRule || room.nextCalledJokerRule || CalledJokerRule.SAME,
     });
 
     room.activeGame = game;
     return game;
+  }
+
+  /**
+   * Update streak after a match ends. Returns true if this win triggers streak bonus.
+   */
+  updateStreak(roomId: string, winnerUserId: string): boolean {
+    const room = this.rooms.get(roomId);
+    if (!room) return false;
+
+    if (room.streak.holderUserId === winnerUserId) {
+      room.streak.consecutiveWins += 1;
+    } else {
+      // New holder
+      room.streak.holderUserId = winnerUserId;
+      room.streak.consecutiveWins = 1;
+    }
+
+    // Streak bonus fires exactly on the 3rd consecutive win, then resets
+    if (room.streak.consecutiveWins === 3) {
+      room.streak.consecutiveWins = 0; // reset after bonus awarded
+      return true; // isStreakWin = true
+    }
+
+    return false;
+  }
+
+  /**
+   * Reset streak when player composition changes.
+   */
+  resetStreak(roomId: string): void {
+    const room = this.rooms.get(roomId);
+    if (!room) return;
+    room.streak = { holderUserId: null, consecutiveWins: 0 };
   }
 }
 

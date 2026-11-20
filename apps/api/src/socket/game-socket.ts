@@ -14,36 +14,47 @@ import {
   declareDobeWin,
   forfeit,
   autoDiscard,
+  revertDrawnDiscard,
 } from "@conquor/engine";
 import {
   MoveType,
   RoomState,
   TurnPhase,
   MatchState,
+  CalledJokerRule,
   type MatchPublicState,
   type PublicPlayerView,
 } from "@conquor/shared";
 import { WalletService, SettlementService } from "@conquor/wallet";
 import { defaultLedgerStore } from "../prisma-ledger.js";
+import { matchPersistence } from "../services/match-persistence.js";
 
 const walletService = new WalletService(defaultLedgerStore);
 const settlementService = new SettlementService(walletService);
 
-// Active timers map: roomId -> NodeJS.Timeout
+// ─── Timer maps ──────────────────────────────────────────────────────────────
+/** Per-room turn timer (action phase). roomId -> NodeJS.Timeout */
 const turnTimers = new Map<string, NodeJS.Timeout>();
+/** Per-room draw phase timer (fires if player doesn't draw in 15s). roomId -> NodeJS.Timeout */
+const drawTimers = new Map<string, NodeJS.Timeout>();
+/** Per-user disconnect timer. userId -> NodeJS.Timeout */
 const disconnectTimers = new Map<string, NodeJS.Timeout>();
+/** Per-room countdown timers. roomId -> NodeJS.Timeout */
+const countdownTimers = new Map<string, NodeJS.Timeout>();
+/** Per-room Rule-17 revert timer. roomId -> NodeJS.Timeout */
+const rule17Timers = new Map<string, NodeJS.Timeout>();
+/** Per-room called-joker choice timer. roomId -> NodeJS.Timeout */
+const jokerChoiceTimers = new Map<string, NodeJS.Timeout>();
+
+// ─────────────────────────────────────────────────────────────────────────────
 
 export function setupGameSocket(io: Server): void {
-  // Authentication middleware
+  // ── Authentication middleware ──────────────────────────────────────────────
   io.use((socket: Socket, next) => {
     const token = socket.handshake.auth.token || socket.handshake.query.token;
-    if (!token) {
-      return next(new Error("Authentication token required"));
-    }
+    if (!token) return next(new Error("Authentication token required"));
     const user = verifyUserToken(token as string);
-    if (!user) {
-      return next(new Error("Invalid authorization token"));
-    }
+    if (!user) return next(new Error("Invalid authorization token"));
     (socket as any).user = user;
     next();
   });
@@ -58,6 +69,7 @@ export function setupGameSocket(io: Server): void {
       disconnectTimers.delete(user.userId);
     }
 
+    // ── join_room ────────────────────────────────────────────────────────────
     socket.on("join_room", async (data: { roomId: string }) => {
       const { roomId } = data;
       const joinRes = roomManager.joinRoom(roomId, {
@@ -78,24 +90,36 @@ export function setupGameSocket(io: Server): void {
       io.to(roomId).emit("room_updated", {
         roomId: room.id,
         status: room.status,
-        players: room.players.map((p) => ({
-          userId: p.userId,
-          username: p.username,
-        })),
+        players: room.players.map((p) => ({ userId: p.userId, username: p.username })),
         countdownEndsAt: room.countdownEndsAt,
       });
 
-      // If room is already in progress, send current game state to reconnecting player
+      // If game already in progress, send current state to reconnecting player
       if (room.activeGame) {
         sendGameState(io, room);
       }
 
-      // Check if room is ready to start (4 players or countdown trigger)
+      // Auto-start if room is now full
       if (room.players.length === room.maxPlayers && room.status !== RoomState.PLAYING) {
         await startMatchForRoom(io, room);
+        return;
+      }
+
+      // Start the 60-second countdown if 2+ players and not already ticking
+      if (room.status === RoomState.COUNTDOWN && !countdownTimers.has(roomId)) {
+        const remaining = (room.countdownEndsAt ?? Date.now() + 60000) - Date.now();
+        const timer = setTimeout(async () => {
+          countdownTimers.delete(roomId);
+          const r = roomManager.getRoom(roomId);
+          if (r && r.status === RoomState.COUNTDOWN && r.players.length >= 2) {
+            await startMatchForRoom(io, r);
+          }
+        }, Math.max(remaining, 0));
+        countdownTimers.set(roomId, timer);
       }
     });
 
+    // ── start_game_now (host shortcut) ───────────────────────────────────────
     socket.on("start_game_now", async () => {
       if (!currentRoomId) return;
       const room = roomManager.getRoom(currentRoomId);
@@ -103,69 +127,135 @@ export function setupGameSocket(io: Server): void {
       await startMatchForRoom(io, room);
     });
 
-    socket.on("game_action", async (data: { actionType: MoveType; payload?: any }) => {
+    // ── choose_called_joker (winner's post-match choice) ─────────────────────
+    socket.on("choose_called_joker", (data: { rule: CalledJokerRule }) => {
+      if (!currentRoomId) return;
+      const room = roomManager.getRoom(currentRoomId);
+      if (!room) return;
+      // Only the previous match winner may respond
+      if (room.previousWinnerUserId !== user.userId) return;
+
+      if (jokerChoiceTimers.has(currentRoomId)) {
+        clearTimeout(jokerChoiceTimers.get(currentRoomId)!);
+        jokerChoiceTimers.delete(currentRoomId);
+      }
+
+      const rule = Object.values(CalledJokerRule).includes(data.rule)
+        ? data.rule
+        : CalledJokerRule.SAME;
+      room.nextCalledJokerRule = rule;
+
+      io.to(currentRoomId).emit("called_joker_chosen", { rule });
+    });
+
+    // ── game_action ──────────────────────────────────────────────────────────
+    socket.on("game_action", async (data: { actionType: string; payload?: any }) => {
       if (!currentRoomId) return;
       const room = roomManager.getRoom(currentRoomId);
       if (!room || !room.activeGame) return;
 
       const state = room.activeGame;
-      if (state.currentTurnUserId !== user.userId) {
+      const { actionType, payload = {} } = data;
+
+      // Most actions require the current-turn player; FORFEIT is self-service
+      if (actionType !== MoveType.FORFEIT && state.currentTurnUserId !== user.userId) {
         socket.emit("error_message", { message: "Not your turn" });
         return;
       }
 
-      const { actionType, payload = {} } = data;
-      let res: any;
+      let res: ReturnType<typeof drawFromDeck>;
 
       switch (actionType) {
+        // ── DRAW ──────────────────────────────────────────────────────────────
         case MoveType.DRAW: {
           if (payload.target === "DISCARD") {
             res = drawFromDiscard(state, user.userId);
+            if (res.success && res.newState) {
+              const player = res.newState.players.find((p) => p.userId === user.userId);
+              // If closed player drew from discard, start Rule-17 revert timer
+              if (player && !player.isOpen && player.unopenedDrawnDiscardCard) {
+                clearRule17Timer(room.id);
+                startRule17Timer(io, room, user.userId);
+              }
+            }
           } else if (payload.target === "BOTTOM") {
             res = drawBottomCard(state, user.userId);
           } else {
             res = drawFromDeck(state, user.userId);
           }
+          // Clear draw-phase timer once a draw succeeds
+          if (res.success) clearDrawTimer(room.id);
           break;
         }
 
+        // ── DISCARD ───────────────────────────────────────────────────────────
         case MoveType.DISCARD: {
+          const player = state.players.find((p) => p.userId === user.userId);
+          // Rule 17 safety: if closed player has unopened drawn discard, block
+          if (player && player.unopenedDrawnDiscardCard && !player.isOpen) {
+            socket.emit("error_message", {
+              message: "Rule 17: You must open (41+ pts) this turn because you drew from the discard pile.",
+            });
+            return;
+          }
           res = discard(state, user.userId, payload.cardId);
+          if (res.success) clearRule17Timer(room.id);
           break;
         }
 
+        // ── MELD / OPEN ───────────────────────────────────────────────────────
         case MoveType.MELD:
         case MoveType.DECLARE_OPEN: {
           res = layMelds(state, user.userId, payload.meldsCardIds || []);
+          // If opening succeeded for a closed player who drew from discard, cancel Rule-17 timer
+          if (res.success && res.newState) {
+            const p = res.newState.players.find((pl) => pl.userId === user.userId);
+            if (p && p.isOpen) clearRule17Timer(room.id);
+          }
           break;
         }
 
+        // ── EXTEND MELD ───────────────────────────────────────────────────────
+        case MoveType.EXTEND_MELD: {
+          res = extendMeld(state, user.userId, payload.meldId, payload.cardIds || []);
+          break;
+        }
+
+        // ── REPLACE JOKER ─────────────────────────────────────────────────────
         case MoveType.REPLACE_JOKER: {
           res = replaceJoker(
-            state,
-            user.userId,
-            payload.meldId,
-            payload.jokerCardId,
-            payload.replacementCardId
+            state, user.userId,
+            payload.meldId, payload.jokerCardId, payload.replacementCardId
           );
           break;
         }
 
+        // ── DECLARE WIN ───────────────────────────────────────────────────────
         case MoveType.DECLARE_WIN: {
+          // Check streak before passing isStreakWin — will be confirmed after win
           res = declareWin(state, user.userId, {
             finalDiscardId: payload.finalDiscardId,
             newMeldsToLay: payload.newMeldsToLay,
+            tableMeldExtensions: payload.tableMeldExtensions,
+            isStreakWin: false, // provisional — settled in finishMatch
           });
           break;
         }
 
+        // ── DECLARE DOBE WIN ──────────────────────────────────────────────────
+        case MoveType.DECLARE_DOBE_WIN: {
+          res = declareDobeWin(state, user.userId, payload.finalDiscardId);
+          break;
+        }
+
+        // ── FORFEIT ───────────────────────────────────────────────────────────
         case MoveType.FORFEIT: {
           res = forfeit(state, user.userId);
           break;
         }
 
         default:
-          socket.emit("error_message", { message: `Unsupported action ${actionType}` });
+          socket.emit("error_message", { message: `Unsupported action: ${actionType}` });
           return;
       }
 
@@ -174,34 +264,39 @@ export function setupGameSocket(io: Server): void {
         return;
       }
 
-      room.activeGame = res.newState;
+      room.activeGame = res.newState!;
       sendGameState(io, room);
 
-      // Handle match finish
-      if (room.activeGame && room.activeGame.status === MatchState.FINISHED) {
+      // Persist move
+      matchPersistence
+        .recordMove(room.activeGame.matchId, user.userId, actionType, payload)
+        .catch(() => {});
+
+      if (room.activeGame.status === MatchState.FINISHED) {
         await finishMatch(io, room);
       } else {
         resetTurnTimer(io, room);
       }
     });
 
+    // ── disconnect ───────────────────────────────────────────────────────────
     socket.on("disconnect", () => {
       if (!currentRoomId) return;
       const room = roomManager.getRoom(currentRoomId);
       if (!room) return;
 
       if (room.status === RoomState.WAITING || room.status === RoomState.COUNTDOWN) {
+        const prevCount = room.players.length;
         roomManager.leaveRoom(currentRoomId, user.userId);
+        // Reset streak if roster changed
+        if (room.players.length !== prevCount) roomManager.resetStreak(currentRoomId);
         io.to(currentRoomId).emit("room_updated", {
           roomId: room.id,
           status: room.status,
-          players: room.players.map((p) => ({
-            userId: p.userId,
-            username: p.username,
-          })),
+          players: room.players.map((p) => ({ userId: p.userId, username: p.username })),
         });
       } else if (room.status === RoomState.PLAYING && room.activeGame) {
-        // Rule 37: 15-second reconnect window
+        // Rule 37: 15-second reconnect window (concurrent with turn timer)
         io.to(currentRoomId).emit("player_disconnected", {
           userId: user.userId,
           reconnectWindowSeconds: 15,
@@ -209,7 +304,6 @@ export function setupGameSocket(io: Server): void {
 
         const timer = setTimeout(async () => {
           disconnectTimers.delete(user.userId);
-          // Rule 38: Failure to reconnect = forfeit
           if (room.activeGame && room.activeGame.status === MatchState.IN_PROGRESS) {
             const forfeitRes = forfeit(room.activeGame, user.userId);
             if (forfeitRes.success && forfeitRes.newState) {
@@ -217,6 +311,8 @@ export function setupGameSocket(io: Server): void {
               sendGameState(io, room);
               if (room.activeGame.status === MatchState.FINISHED) {
                 await finishMatch(io, room);
+              } else {
+                resetTurnTimer(io, room);
               }
             }
           }
@@ -228,95 +324,284 @@ export function setupGameSocket(io: Server): void {
   });
 }
 
+// ─── startMatchForRoom ────────────────────────────────────────────────────────
+/**
+ * Locks stakes atomically (rollback on failure), then starts the game.
+ * Requires wallet balance ≥ 2× stake (Rule: player must have 2× stake reserved).
+ */
 async function startMatchForRoom(io: Server, room: GameRoom): Promise<void> {
-  // Deduct stakes from all players
+  // Clear countdown timer
+  if (countdownTimers.has(room.id)) {
+    clearTimeout(countdownTimers.get(room.id)!);
+    countdownTimers.delete(room.id);
+  }
+
+  const lockedFor: string[] = [];
+  const stake = room.stake;
+
+  // 1. Check 2× balance and lock atomically with rollback
   for (const p of room.players) {
+    // 2× stake check
+    const balance = await walletService.getBalance(p.userId).catch(() => 0);
+    if (balance < stake * 2) {
+      io.to(room.id).emit("error_message", {
+        message: `Player ${p.username || p.userId} needs ≥ 2× stake (${stake * 2} ETB) to join. Match cancelled.`,
+      });
+      // Rollback all already-locked stakes
+      for (const lockedUserId of lockedFor) {
+        await walletService.refundStake(lockedUserId, stake, room.id).catch(() => {});
+      }
+      room.status = RoomState.WAITING;
+      return;
+    }
+
     try {
-      await walletService.lockStake(p.userId, room.stake, room.id);
+      await walletService.lockStake(p.userId, stake, room.id);
+      lockedFor.push(p.userId);
     } catch (err: any) {
       io.to(room.id).emit("error_message", {
-        message: `Player ${p.username || p.userId} has insufficient funds for stake. Match cancelled.`,
+        message: `Failed to lock stake for ${p.username || p.userId}. Match cancelled.`,
       });
+      for (const lockedUserId of lockedFor) {
+        await walletService.refundStake(lockedUserId, stake, room.id).catch(() => {});
+      }
       room.status = RoomState.WAITING;
       return;
     }
   }
 
+  // 2. Start game
   const game = roomManager.startGame(room.id);
   sendGameState(io, room);
   resetTurnTimer(io, room);
+
+  // Persist match start
+  matchPersistence.recordMatchStart(room, game).catch(() => {});
 }
 
+// ─── Turn timer (two-stage: DRAW + ACTION) ────────────────────────────────────
+/**
+ * Clears all existing timers for a room and starts fresh two-stage turn timers.
+ * Stage 1: DRAW phase — 15s to draw. Auto-draws from deck if expired.
+ * Stage 2: ACTION phase — 15s to act. Auto-discards if expired.
+ *          2 consecutive action timeouts → auto-forfeit.
+ */
 function resetTurnTimer(io: Server, room: GameRoom): void {
-  if (turnTimers.has(room.id)) {
-    clearTimeout(turnTimers.get(room.id)!);
-    turnTimers.delete(room.id);
-  }
+  clearTurnTimer(room.id);
+  clearDrawTimer(room.id);
 
   if (!room.activeGame || room.activeGame.status !== MatchState.IN_PROGRESS) return;
-
   const currentTurnUserId = room.activeGame.currentTurnUserId;
   if (!currentTurnUserId) return;
 
-  // Rule 34: 15 seconds turn timer
+  if (room.activeGame.turnPhase === TurnPhase.DRAW) {
+    startDrawPhaseTimer(io, room, currentTurnUserId);
+  } else {
+    startActionPhaseTimer(io, room, currentTurnUserId);
+  }
+}
+
+function startDrawPhaseTimer(io: Server, room: GameRoom, userId: string): void {
   const endsAt = Date.now() + 15000;
-  io.to(room.id).emit("turn_timer", {
-    userId: currentTurnUserId,
-    durationSeconds: 15,
-    endsAt: new Date(endsAt).toISOString(),
-  });
+  io.to(room.id).emit("turn_timer", { phase: "DRAW", userId, durationSeconds: 15, endsAt: new Date(endsAt).toISOString() });
+
+  const timer = setTimeout(async () => {
+    drawTimers.delete(room.id);
+    if (!room.activeGame || room.activeGame.status !== MatchState.IN_PROGRESS) return;
+    if (room.activeGame.currentTurnUserId !== userId) return;
+
+    // Auto-draw from deck
+    const drawRes = drawFromDeck(room.activeGame, userId);
+    if (drawRes.success && drawRes.newState) {
+      room.activeGame = drawRes.newState;
+      sendGameState(io, room);
+      startActionPhaseTimer(io, room, userId);
+    }
+  }, 15000);
+
+  drawTimers.set(room.id, timer);
+}
+
+function startActionPhaseTimer(io: Server, room: GameRoom, userId: string): void {
+  const endsAt = Date.now() + 15000;
+  io.to(room.id).emit("turn_timer", { phase: "ACTION", userId, durationSeconds: 15, endsAt: new Date(endsAt).toISOString() });
 
   const timer = setTimeout(async () => {
     turnTimers.delete(room.id);
     if (!room.activeGame || room.activeGame.status !== MatchState.IN_PROGRESS) return;
+    if (room.activeGame.currentTurnUserId !== userId) return;
 
-    // Rule 35: Auto discard on timer expiry
-    const autoRes = autoDiscard(room.activeGame, currentTurnUserId);
+    // Rule 17 revert: if player has closed-drawn-discard card, revert before auto-discarding
+    const pState = room.activeGame.players.find((p) => p.userId === userId);
+    if (pState && pState.unopenedDrawnDiscardCard && !pState.isOpen) {
+      const revertRes = revertDrawnDiscard(room.activeGame, userId);
+      if (revertRes.success && revertRes.newState) {
+        room.activeGame = revertRes.newState;
+        sendGameState(io, room);
+        io.to(room.id).emit("rule17_reverted", { userId, message: "Discard returned — card reverted to discard pile." });
+        // Reset and re-start turn at DRAW phase
+        resetTurnTimer(io, room);
+        return;
+      }
+    }
+
+    // Auto-discard
+    const autoRes = autoDiscard(room.activeGame, userId);
     if (autoRes.success && autoRes.newState) {
       room.activeGame = autoRes.newState;
+
+      // Track consecutive timeouts
+      const player = room.activeGame.players.find((p) => p.userId === userId);
+      if (player) {
+        (player as any).consecutiveTimeouts = ((player as any).consecutiveTimeouts || 0) + 1;
+      }
+
       sendGameState(io, room);
+
       if (room.activeGame.status === MatchState.FINISHED) {
         await finishMatch(io, room);
-      } else {
-        resetTurnTimer(io, room);
+        return;
       }
+
+      // 2 consecutive timeouts → auto-forfeit
+      if (player && (player as any).consecutiveTimeouts >= 2) {
+        const forfeitRes = forfeit(room.activeGame, userId);
+        if (forfeitRes.success && forfeitRes.newState) {
+          room.activeGame = forfeitRes.newState;
+          io.to(room.id).emit("player_auto_forfeited", { userId });
+          sendGameState(io, room);
+          if (room.activeGame.status === MatchState.FINISHED) {
+            await finishMatch(io, room);
+            return;
+          }
+        }
+      }
+
+      resetTurnTimer(io, room);
     }
   }, 15000);
 
   turnTimers.set(room.id, timer);
 }
 
+// ─── Rule-17 timer ────────────────────────────────────────────────────────────
+/**
+ * When a closed player draws from the discard pile, they have 15s to open.
+ * If they don't, the card auto-reverts to the discard pile top and the timer resets.
+ */
+function startRule17Timer(io: Server, room: GameRoom, userId: string): void {
+  clearRule17Timer(room.id);
+  io.to(room.id).emit("rule17_warning", { userId, message: "You have 15 seconds to open (41+ pts) or the card reverts." });
+
+  const timer = setTimeout(async () => {
+    rule17Timers.delete(room.id);
+    if (!room.activeGame || room.activeGame.status !== MatchState.IN_PROGRESS) return;
+    const p = room.activeGame.players.find((pl) => pl.userId === userId);
+    if (!p || p.isOpen || !p.unopenedDrawnDiscardCard) return;
+
+    const revertRes = revertDrawnDiscard(room.activeGame, userId);
+    if (revertRes.success && revertRes.newState) {
+      room.activeGame = revertRes.newState;
+      sendGameState(io, room);
+      io.to(room.id).emit("rule17_reverted", { userId, message: "Card reverted — choose another draw source." });
+      resetTurnTimer(io, room);
+    }
+  }, 15000);
+
+  rule17Timers.set(room.id, timer);
+}
+
+// ─── finishMatch ──────────────────────────────────────────────────────────────
 async function finishMatch(io: Server, room: GameRoom): Promise<void> {
   if (!room.activeGame || !room.activeGame.winnerId) return;
 
-  if (turnTimers.has(room.id)) {
-    clearTimeout(turnTimers.get(room.id)!);
-    turnTimers.delete(room.id);
-  }
+  clearTurnTimer(room.id);
+  clearDrawTimer(room.id);
+  clearRule17Timer(room.id);
 
   const game = room.activeGame;
   const winnerUserId = game.winnerId!;
+
+  // ── Streak check (Rules 32-33) ────────────────────────────────────────────
+  const isStreakWin = roomManager.updateStreak(room.id, winnerUserId);
+
+  // Apply streak multiplier retroactively if it's a 3rd-win streak
+  const effectiveMultiplier = isStreakWin ? 2 : game.multiplier;
+
+  // ── Settle ────────────────────────────────────────────────────────────────
   const settlement = await settlementService.settleMatch({
     matchId: game.matchId,
     stake: game.stake,
     playerCount: game.playerCount,
     winnerUserId,
     winType: game.winType!,
-    multiplier: game.multiplier,
+    multiplier: effectiveMultiplier,
     participantUserIds: game.players.map((p) => p.userId),
   });
 
   room.status = RoomState.RESULTS;
-  room.previousWinnerUserId = game.winnerId;
+  room.previousWinnerUserId = winnerUserId;
 
   io.to(room.id).emit("match_finished", {
-    winnerId: game.winnerId,
+    winnerId: winnerUserId,
     winType: game.winType,
-    multiplier: game.multiplier,
+    multiplier: effectiveMultiplier,
+    isStreakWin,
     payout: settlement.payoutAmount,
     houseCut: settlement.houseCut,
     reserveContribution: settlement.reserveContribution,
   });
+
+  // Persist match end, settlement, win validation, replay, snapshot & reserve transactions
+  matchPersistence
+    .recordMatchEnd({
+      room,
+      state: game,
+      settlement,
+      winnerUserId,
+      winType: game.winType!,
+      multiplier: effectiveMultiplier,
+      isStreakWin,
+    })
+    .catch(() => {});
+
+  // ── Called-Joker choice phase (15s) ───────────────────────────────────────
+  const winnerConn = room.players.find((p) => p.userId === winnerUserId);
+  if (winnerConn) {
+    io.to(winnerConn.socketId).emit("choose_called_joker_prompt", {
+      message: "Choose Called Joker rule for the next match (15s or defaults to SAME).",
+      options: Object.values(CalledJokerRule),
+    });
+
+    const choiceTimer = setTimeout(() => {
+      jokerChoiceTimers.delete(room.id);
+      // Default to SAME if no choice made
+      room.nextCalledJokerRule = CalledJokerRule.SAME;
+    }, 15000);
+    jokerChoiceTimers.set(room.id, choiceTimer);
+  }
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function clearTurnTimer(roomId: string): void {
+  if (turnTimers.has(roomId)) {
+    clearTimeout(turnTimers.get(roomId)!);
+    turnTimers.delete(roomId);
+  }
+}
+
+function clearDrawTimer(roomId: string): void {
+  if (drawTimers.has(roomId)) {
+    clearTimeout(drawTimers.get(roomId)!);
+    drawTimers.delete(roomId);
+  }
+}
+
+function clearRule17Timer(roomId: string): void {
+  if (rule17Timers.has(roomId)) {
+    clearTimeout(rule17Timers.get(roomId)!);
+    rule17Timers.delete(roomId);
+  }
 }
 
 function sendGameState(io: Server, room: GameRoom): void {
@@ -346,18 +631,17 @@ function sendGameState(io: Server, room: GameRoom): void {
     houseCommission: game.houseCommission,
     multiplier: game.multiplier,
     players: publicPlayers,
-    discardPileTop: game.discardPile.length > 0 ? game.discardPile[game.discardPile.length - 1]!.code : null,
+    discardPileTop: game.discardPile.length > 0
+      ? game.discardPile[game.discardPile.length - 1]!.code
+      : null,
     drawPileCount: game.drawPile.length,
     timerEndsAt: null,
   };
 
-  // Broadcast public state to all room participants
   io.to(room.id).emit("match_public_state", publicState);
-
-  // Send table melds
   io.to(room.id).emit("table_melds", { melds: game.melds });
 
-  // Send private hand secretly to each player
+  // Send private hand to each player individually
   for (const player of game.players) {
     const conn = room.players.find((cp) => cp.userId === player.userId);
     if (conn && conn.socketId) {

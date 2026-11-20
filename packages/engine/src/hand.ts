@@ -2,7 +2,7 @@ import { WinType, type CardCode } from "@conquor/shared";
 import type { GameCard, GameMeld, GameState } from "./types.js";
 import { getCardRank } from "./deck.js";
 import { isCalledJoker, isWild } from "./joker.js";
-import { validateMeld } from "./meld.js";
+import { validateMeld, canExtendMeld } from "./meld.js";
 
 /**
  * Checks if a given 10-card list can form 5 valid pairs (same rank or with wildcards).
@@ -96,7 +96,9 @@ export function validateWinningHand(
   playerHand: GameCard[],
   finalDiscard: GameCard,
   newMeldsToLay: GameCard[][],
-  calledJokerCode: CardCode | null
+  calledJokerCode: CardCode | null,
+  tableMelds: GameMeld[] = [],
+  tableMeldExtensions: Array<{ meldId: string; cards: GameCard[] }> = []
 ): { valid: boolean; error?: string } {
   // Total cards held must include the final discard
   const discardIdx = playerHand.findIndex((c) => c.id === finalDiscard.id);
@@ -109,8 +111,9 @@ export function validateWinningHand(
     ...playerHand.slice(discardIdx + 1),
   ];
 
-  // All new melds must be valid
   const usedCardIds = new Set<string>();
+
+  // 1. All new standalone melds must be valid
   for (let i = 0; i < newMeldsToLay.length; i++) {
     const meldCards = newMeldsToLay[i]!;
     const validation = validateMeld(meldCards, calledJokerCode);
@@ -125,11 +128,28 @@ export function validateWinningHand(
     }
   }
 
-  // All cards in handWithoutDiscard must be accounted for in the new melds
+  // 2. All table meld extensions must be valid (open player 1-2 card endgame)
+  for (const ext of tableMeldExtensions) {
+    const targetMeld = tableMelds.find((m) => m.id === ext.meldId);
+    if (!targetMeld) {
+      return { valid: false, error: `Target table meld ${ext.meldId} not found` };
+    }
+    if (!canExtendMeld(targetMeld, ext.cards, calledJokerCode)) {
+      return { valid: false, error: `Cards do not legally extend table meld ${ext.meldId}` };
+    }
+    for (const c of ext.cards) {
+      if (usedCardIds.has(c.id)) {
+        return { valid: false, error: `Card ${c.code} is used in multiple melds or extensions` };
+      }
+      usedCardIds.add(c.id);
+    }
+  }
+
+  // All cards in handWithoutDiscard must be accounted for in either new melds or table extensions
   if (usedCardIds.size !== handWithoutDiscard.length) {
     return {
       valid: false,
-      error: `Hand has ${handWithoutDiscard.length} cards to meld, but proposed melds use ${usedCardIds.size} cards`,
+      error: `Hand has ${handWithoutDiscard.length} cards to meld, but proposed melds/extensions use ${usedCardIds.size} cards`,
     };
   }
 
@@ -137,7 +157,7 @@ export function validateWinningHand(
     if (!usedCardIds.has(c.id)) {
       return {
         valid: false,
-        error: `Card ${c.code} was not included in any meld`,
+        error: `Card ${c.code} was not included in any meld or extension`,
       };
     }
   }
