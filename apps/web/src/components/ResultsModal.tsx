@@ -1,13 +1,22 @@
 "use client";
 
-import React from "react";
+import React, { useEffect } from "react";
 import { useGameStore } from "../lib/store";
 import { Trophy, RefreshCw, LogOut } from "lucide-react";
 import { triggerHaptic } from "../lib/telegram";
+import { fireConfetti } from "../lib/confetti";
+import { sound } from "../lib/sound";
 
 export const ResultsModal: React.FC = () => {
   const { matchResult, setMatchResult, setActiveRoom, setMatchState, setPrivateHand, user } =
     useGameStore();
+
+  useEffect(() => {
+    if (matchResult) {
+      fireConfetti(3500);
+      sound.playVictoryFanfare();
+    }
+  }, [matchResult]);
 
   if (!matchResult) return null;
 

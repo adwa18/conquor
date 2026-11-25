@@ -30,12 +30,39 @@ export interface MatchResult {
   reserveContribution: number;
 }
 
+export interface ChatMessage {
+  id: string;
+  userId: string;
+  username: string;
+  text: string;
+  isSpectator?: boolean;
+  timestamp: number;
+}
+
+export interface TableReaction {
+  id: string;
+  emoji: string;
+  username: string;
+}
+
 interface GameStore {
   user: UserProfile | null;
   token: string | null;
   balance: number;
   setUser: (user: UserProfile | null, token: string | null) => void;
   setBalance: (balance: number) => void;
+
+  isSpectator: boolean;
+  setIsSpectator: (isSpectator: boolean) => void;
+  spectatorsCount: number;
+  setSpectatorsCount: (count: number) => void;
+
+  chatMessages: ChatMessage[];
+  addChatMessage: (msg: ChatMessage) => void;
+  clearChat: () => void;
+
+  floatingReactions: TableReaction[];
+  addReaction: (rx: TableReaction) => void;
 
   selectedStake: StakeAmount;
   setSelectedStake: (stake: StakeAmount) => void;
@@ -75,6 +102,24 @@ export const useGameStore = create<GameStore>((set) => ({
   balance: 1000, // Default preview balance
   setUser: (user, token) => set({ user, token }),
   setBalance: (balance) => set({ balance }),
+
+  isSpectator: false,
+  setIsSpectator: (isSpectator) => set({ isSpectator }),
+  spectatorsCount: 0,
+  setSpectatorsCount: (spectatorsCount) => set({ spectatorsCount }),
+
+  chatMessages: [],
+  addChatMessage: (msg) =>
+    set((state) => ({
+      chatMessages: [...state.chatMessages.slice(-49), msg],
+    })),
+  clearChat: () => set({ chatMessages: [] }),
+
+  floatingReactions: [],
+  addReaction: (rx) =>
+    set((state) => ({
+      floatingReactions: [...state.floatingReactions.slice(-9), rx],
+    })),
 
   selectedStake: 100,
   setSelectedStake: (stake) => set({ selectedStake: stake }),

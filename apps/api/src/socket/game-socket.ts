@@ -29,6 +29,7 @@ import {
 import { WalletService, SettlementService } from "@conquor/wallet";
 import { defaultLedgerStore } from "../prisma-ledger.js";
 import { matchPersistence } from "../services/match-persistence.js";
+import { getPrisma } from "../db.js";
 
 const walletService = new WalletService(defaultLedgerStore);
 const settlementService = new SettlementService(walletService);
@@ -133,6 +134,111 @@ export function setupGameSocket(io: Server): void {
         }, Math.max(remaining, 0));
         countdownTimers.set(roomId, timer);
       }
+    });
+
+    // ── spectate_room ────────────────────────────────────────────────────────
+    socket.on("spectate_room", (data: { roomId: string }) => {
+      const { roomId } = data;
+      const targetRoom = roomManager.getRoom(roomId);
+      if (!targetRoom) {
+        socket.emit("error_message", { message: "Room not found for spectating" });
+        return;
+      }
+
+      currentRoomId = roomId;
+      (socket as any).isSpectator = true;
+      roomManager.addSpectator(roomId, socket.id);
+      socket.join(roomId);
+
+      socket.emit("spectator_joined_ack", {
+        roomId,
+        spectatorCount: targetRoom.spectators.length,
+      });
+
+      io.to(roomId).emit("spectators_updated", {
+        count: targetRoom.spectators.length,
+      });
+
+      // Send live public state to spectator
+      if (targetRoom.activeGame) {
+        const game = targetRoom.activeGame;
+        const publicPlayers: PublicPlayerView[] = game.players.map((p) => ({
+          userId: p.userId,
+          seat: p.seat,
+          username: p.username,
+          isOpen: p.isOpen,
+          status: p.status,
+          cardCount: p.hand.length,
+        }));
+
+        const publicState: MatchPublicState = {
+          matchId: game.matchId,
+          roomId: game.roomId,
+          status: game.status,
+          stake: game.stake,
+          bottomCard: game.bottomCard ? game.bottomCard.code : null,
+          calledJoker: game.calledJokerCode,
+          calledJokerRule: game.calledJokerRule,
+          currentTurnUserId: game.currentTurnUserId,
+          turnPhase: game.turnPhase,
+          pot: game.pot,
+          houseCommission: game.houseCommission,
+          multiplier: game.multiplier,
+          players: publicPlayers,
+          discardPileTop:
+            game.discardPile.length > 0
+              ? game.discardPile[game.discardPile.length - 1]!.code
+              : null,
+          drawPileCount: game.drawPile.length,
+          timerEndsAt: null,
+        };
+
+        socket.emit("match_public_state", publicState);
+        socket.emit("table_melds", { melds: game.melds });
+      }
+    });
+
+    // ── leave_spectate ───────────────────────────────────────────────────────
+    socket.on("leave_spectate", () => {
+      if (!currentRoomId) return;
+      roomManager.removeSpectator(currentRoomId, socket.id);
+      const room = roomManager.getRoom(currentRoomId);
+      if (room) {
+        io.to(currentRoomId).emit("spectators_updated", { count: room.spectators.length });
+      }
+      socket.leave(currentRoomId);
+      currentRoomId = null;
+      (socket as any).isSpectator = false;
+    });
+
+    // ── send_chat (in-game table chat) ───────────────────────────────────────
+    socket.on("send_chat", (data: { text: string }) => {
+      if (!currentRoomId || !data.text || typeof data.text !== "string") return;
+      const cleanText = data.text.trim().substring(0, 140);
+      if (!cleanText) return;
+
+      io.to(currentRoomId).emit("chat_message", {
+        id: `msg_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        userId: user.userId,
+        username: user.username || "Player",
+        text: cleanText,
+        isSpectator: Boolean((socket as any).isSpectator),
+        timestamp: Date.now(),
+      });
+    });
+
+    // ── send_reaction (in-game emoji reaction) ───────────────────────────────
+    socket.on("send_reaction", (data: { emoji: string }) => {
+      if (!currentRoomId || !data.emoji) return;
+      const ALLOWED = ["☕", "👏", "🔥", "👑", "😱", "🎲", "👍", "🏆"];
+      if (!ALLOWED.includes(data.emoji)) return;
+
+      io.to(currentRoomId).emit("table_reaction", {
+        id: `rx_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        userId: user.userId,
+        username: user.username || "Player",
+        emoji: data.emoji,
+      });
     });
 
     // ── leave_room ───────────────────────────────────────────────────────────
@@ -347,6 +453,12 @@ export function setupGameSocket(io: Server): void {
       if (!currentRoomId) return;
       const room = roomManager.getRoom(currentRoomId);
       if (!room) return;
+
+      if ((socket as any).isSpectator) {
+        roomManager.removeSpectator(currentRoomId, socket.id);
+        io.to(currentRoomId).emit("spectators_updated", { count: room.spectators.length });
+        return;
+      }
 
       if (room.status === RoomState.WAITING || room.status === RoomState.COUNTDOWN) {
         const prevCount = room.players.length;
@@ -643,6 +755,63 @@ async function finishMatch(io: Server, room: GameRoom): Promise<void> {
       isStreakWin,
     })
     .catch(() => {});
+
+  // ── Referral Bonus System (15 ETB each on friend's 3rd match played) ────────
+  const prisma = getPrisma();
+  if (prisma) {
+    for (const p of game.players) {
+      (async () => {
+        try {
+          const userRec = await (prisma as any).user.findUnique({
+            where: { id: p.userId },
+            select: { id: true, username: true, referredById: true },
+          });
+
+          if (userRec?.referredById) {
+            const finishedMatchesCount = await (prisma as any).matchPlayer.count({
+              where: {
+                userId: p.userId,
+                match: { status: "FINISHED" },
+              },
+            });
+
+            // When reaching 3 matches, verify no prior referral bonus has been credited
+            if (finishedMatchesCount >= 3) {
+              const priorBonus = await (prisma as any).walletTransaction.findFirst({
+                where: {
+                  userId: p.userId,
+                  reference: { contains: "Referral Milestone Bonus" },
+                },
+              });
+
+              if (!priorBonus) {
+                // Award 15 ETB to referee
+                await walletService.deposit(
+                  p.userId,
+                  15,
+                  "Referral Milestone Bonus (3 Matches Played)"
+                );
+                // Award 15 ETB to referrer
+                await walletService.deposit(
+                  userRec.referredById,
+                  15,
+                  `Referral Milestone Bonus (Friend @${userRec.username || "Player"} completed 3 matches)`
+                );
+
+                io.to(room.id).emit("referral_reward_unlocked", {
+                  userId: p.userId,
+                  bonusAmount: 15,
+                  message: `🎉 Referral Reward: 15 ETB bonus credited to @${userRec.username || "Player"} and referrer for completing 3 matches!`,
+                });
+              }
+            }
+          }
+        } catch (refErr) {
+          console.warn("[ReferralBonus] Milestone check error:", refErr);
+        }
+      })().catch(() => {});
+    }
+  }
 
   // ── Called-Joker choice phase (15s) ───────────────────────────────────────
   const winnerConn = room.players.find((p) => p.userId === winnerUserId);

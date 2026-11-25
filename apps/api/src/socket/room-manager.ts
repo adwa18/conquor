@@ -70,8 +70,27 @@ export class RoomManager {
 
   getPublicRooms(): GameRoom[] {
     return Array.from(this.rooms.values()).filter(
-      (r) => r.visibility === RoomVisibility.PUBLIC && r.status === RoomState.WAITING
+      (r) =>
+        r.visibility === RoomVisibility.PUBLIC &&
+        (r.status === RoomState.WAITING ||
+          r.status === RoomState.COUNTDOWN ||
+          r.status === RoomState.PLAYING)
     );
+  }
+
+  addSpectator(roomId: string, socketId: string): boolean {
+    const room = this.rooms.get(roomId);
+    if (!room) return false;
+    if (!room.spectators.includes(socketId)) {
+      room.spectators.push(socketId);
+    }
+    return true;
+  }
+
+  removeSpectator(roomId: string, socketId: string): void {
+    const room = this.rooms.get(roomId);
+    if (!room) return;
+    room.spectators = room.spectators.filter((s) => s !== socketId);
   }
 
   joinRoom(

@@ -17,6 +17,7 @@ interface CardViewProps {
   onDragOver?: (e: React.DragEvent) => void;
   onDrop?: (e: React.DragEvent) => void;
   animationDelay?: number;
+  flip3D?: boolean;
 }
 
 const SUIT_SYMBOLS: Record<string, { symbol: string; color: string }> = {
@@ -39,6 +40,7 @@ export const CardView: React.FC<CardViewProps> = ({
   onDragOver,
   onDrop,
   animationDelay = 0,
+  flip3D = false,
 }) => {
   const handleClick = () => {
     if (onClick) {
@@ -78,7 +80,9 @@ export const CardView: React.FC<CardViewProps> = ({
         onDragOver={onDragOver}
         onDrop={onDrop}
         style={delayStyle}
-        className={`relative rounded-lg bg-gradient-to-br from-amber-100 via-amber-50 to-yellow-200 border-2 card-shadow cursor-pointer transition-all duration-200 flex flex-col justify-between p-1 select-none animate-deal ${
+        className={`relative rounded-lg bg-gradient-to-br from-amber-100 via-amber-50 to-yellow-200 border-2 card-shadow cursor-pointer transition-all duration-200 flex flex-col justify-between p-1 select-none card-3d-interactive ${
+          flip3D ? "animate-flip-3d" : "animate-deal"
+        } ${
           isSelected ? "card-selected border-yellow-500 -translate-y-3 scale-105" : "border-amber-400 hover:-translate-y-1"
         } ${isWild ? "wild-glow" : ""} ${
           small ? "w-10 h-14" : "w-14 h-20 sm:w-16 sm:h-24"
@@ -108,7 +112,9 @@ export const CardView: React.FC<CardViewProps> = ({
       onDragOver={onDragOver}
       onDrop={onDrop}
       style={delayStyle}
-      className={`relative rounded-lg bg-white card-shadow cursor-pointer transition-all duration-200 flex flex-col justify-between p-1 select-none animate-deal ${
+      className={`relative rounded-lg bg-white card-shadow cursor-pointer transition-all duration-200 flex flex-col justify-between p-1 select-none card-3d-interactive ${
+        flip3D ? "animate-flip-3d" : "animate-deal"
+      } ${
         isSelected ? "card-selected border-2 border-yellow-500 -translate-y-3 scale-105 shadow-xl" : "border border-neutral-300 hover:-translate-y-1"
       } ${isWild ? "wild-glow border-yellow-400" : ""} ${
         small ? "w-10 h-14 text-xs" : "w-14 h-20 sm:w-16 sm:h-24 text-sm"

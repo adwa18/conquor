@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { useGameStore } from "../lib/store";
-import { X, ArrowDownRight, ArrowUpRight, PlusCircle } from "lucide-react";
+import { X, ArrowDownRight, ArrowUpRight, PlusCircle, Gift, Sparkles } from "lucide-react";
 import { triggerHaptic } from "../lib/telegram";
 
 interface WalletModalProps {
@@ -64,6 +64,45 @@ export const WalletModal: React.FC<WalletModalProps> = ({ isOpen, onClose }) => 
     }
   };
 
+  const handleDeposit = async (amount: number) => {
+    setLoading(true);
+    triggerHaptic("medium");
+    const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001";
+    try {
+      const res = await fetch(`${apiUrl}/api/wallet/deposit`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ amount, paymentMethod: "TELEBIRR" }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMessage(data.error || "Deposit failed");
+        triggerHaptic("error");
+      } else {
+        setBalance(data.balance);
+        if (data.isFirstDeposit && data.bonusAmount > 0) {
+          setMessage(
+            `🎉 First Deposit 10% Bonus Credited! Added ${data.totalCredited} ETB (+${data.bonusAmount} ETB Bonus)`
+          );
+        } else {
+          setMessage(`Deposit of ${amount} ETB completed successfully!`);
+        }
+        triggerHaptic("success");
+      }
+    } catch {
+      // Local demo mode simulation
+      const bonus = amount * 0.1;
+      setBalance(balance + amount + bonus);
+      setMessage(`Demo Deposit: Added ${amount} ETB + ${bonus} ETB (10% First Deposit Bonus)!`);
+      triggerHaptic("success");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleAdminTopup = (amount: number) => {
     setBalance(balance + amount);
     setMessage(`Added ${amount} ETB to wallet!`);
@@ -93,6 +132,45 @@ export const WalletModal: React.FC<WalletModalProps> = ({ isOpen, onClose }) => 
           </div>
           <div className="text-[11px] text-green-400/80 mt-1">
             Player: {user?.username || "Telegram User"}
+          </div>
+        </div>
+
+        {/* 10% First Deposit Bonus Banner & Deposit Options */}
+        <div className="bg-gradient-to-br from-amber-950/60 via-yellow-950/40 to-neutral-900 border border-yellow-500/40 rounded-xl p-3.5 mb-5 shadow">
+          <div className="flex items-center justify-between mb-1">
+            <div className="flex items-center gap-1.5 text-xs font-black text-yellow-400">
+              <Sparkles className="w-4 h-4 text-yellow-300 animate-pulse" />
+              <span>10% FIRST DEPOSIT BONUS</span>
+            </div>
+            <span className="text-[10px] bg-yellow-500/20 text-yellow-300 px-2 py-0.5 rounded-full font-bold border border-yellow-500/30">
+              +10% Free
+            </span>
+          </div>
+          <p className="text-[11px] text-neutral-300 mb-3">
+            Top up your wallet via Telebirr/CBE. Your first deposit receives an automatic <span className="font-bold text-yellow-300">10% extra bonus</span>!
+          </p>
+
+          <div className="grid grid-cols-4 gap-1.5">
+            {[
+              { amount: 100, bonus: 10 },
+              { amount: 200, bonus: 20 },
+              { amount: 500, bonus: 50 },
+              { amount: 1000, bonus: 100 },
+            ].map((opt) => (
+              <button
+                key={opt.amount}
+                disabled={loading}
+                onClick={() => handleDeposit(opt.amount)}
+                className="bg-neutral-900/90 hover:bg-neutral-800 border border-yellow-500/30 hover:border-yellow-400 rounded-xl py-2 px-1 text-center transition active:scale-95 shadow group"
+              >
+                <div className="text-xs font-black text-white group-hover:text-yellow-300">
+                  {opt.amount} ETB
+                </div>
+                <div className="text-[9px] font-bold text-green-400">
+                  +{opt.bonus} Bonus
+                </div>
+              </button>
+            ))}
           </div>
         </div>
 

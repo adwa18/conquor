@@ -6,6 +6,7 @@ import { getSocket } from "../lib/socket";
 import { initTelegramApp, getTelegramWebApp } from "../lib/telegram";
 import { LobbyView } from "../components/LobbyView";
 import { GameBoard } from "../components/GameBoard";
+import { sound } from "../lib/sound";
 
 export default function Home() {
   const {
@@ -19,6 +20,9 @@ export default function Home() {
     setTurnTimer,
     setMatchResult,
     setErrorMessage,
+    setSpectatorsCount,
+    addChatMessage,
+    addReaction,
   } = useGameStore();
 
   const [initialized, setInitialized] = useState(false);
@@ -78,6 +82,25 @@ export default function Home() {
 
           socket.on("match_finished", (result) => {
             setMatchResult(result);
+          });
+
+          socket.on("spectators_updated", (data: { count: number }) => {
+            setSpectatorsCount(data.count);
+          });
+
+          socket.on("chat_message", (msg) => {
+            addChatMessage(msg);
+            sound.playTimerTick();
+          });
+
+          socket.on("table_reaction", (rx) => {
+            addReaction(rx);
+            sound.playReaction();
+          });
+
+          socket.on("referral_reward_unlocked", (data: { message: string }) => {
+            sound.playJokerChime();
+            alert(data.message);
           });
 
           socket.on("error_message", (err) => {
