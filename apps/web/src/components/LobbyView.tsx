@@ -7,6 +7,8 @@ import type { StakeAmount } from "@conquor/shared";
 import { triggerHaptic } from "../lib/telegram";
 import { Wallet, Play, Plus, Users, Shield, BookOpen } from "lucide-react";
 import { WalletModal } from "./WalletModal";
+import { InstructionsModal } from "./InstructionsModal";
+import { AdminModal } from "./AdminModal";
 
 export const LobbyView: React.FC = () => {
   const {
@@ -20,6 +22,8 @@ export const LobbyView: React.FC = () => {
   } = useGameStore();
 
   const [isWalletOpen, setIsWalletOpen] = useState(false);
+  const [isInstructionsOpen, setIsInstructionsOpen] = useState(false);
+  const [isAdminOpen, setIsAdminOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [rooms, setRooms] = useState<any[]>([]);
 
@@ -123,20 +127,48 @@ export const LobbyView: React.FC = () => {
             </div>
           </div>
 
-          {/* Wallet Button */}
-          <button
-            onClick={() => {
-              triggerHaptic("light");
-              setIsWalletOpen(true);
-            }}
-            className="flex items-center gap-2 bg-gradient-to-r from-neutral-900 to-neutral-800 border border-neutral-700 hover:border-yellow-500/50 px-3 py-1.5 rounded-full shadow transition"
-          >
-            <Wallet className="w-4 h-4 text-yellow-400" />
-            <div className="text-right">
-              <div className="text-xs font-black text-white">{balance.toLocaleString()}</div>
-              <div className="text-[9px] font-bold text-yellow-400 leading-none">ETB</div>
-            </div>
-          </button>
+          <div className="flex items-center gap-2">
+            {/* Rules / Guide Button */}
+            <button
+              onClick={() => {
+                triggerHaptic("light");
+                setIsInstructionsOpen(true);
+              }}
+              className="p-2 rounded-full bg-neutral-900 border border-neutral-700 hover:border-yellow-400/50 text-neutral-300 hover:text-yellow-400 transition"
+              title="Game Rules"
+            >
+              <BookOpen className="w-4 h-4" />
+            </button>
+
+            {/* Admin Center Button (shown if user is admin or in dev mode) */}
+            {user?.isAdmin && (
+              <button
+                onClick={() => {
+                  triggerHaptic("medium");
+                  setIsAdminOpen(true);
+                }}
+                className="p-2 rounded-full bg-red-950/80 border border-red-600/60 hover:border-red-400 text-red-300 hover:text-white transition shadow"
+                title="Admin Control Center"
+              >
+                <Shield className="w-4 h-4" />
+              </button>
+            )}
+
+            {/* Wallet Button */}
+            <button
+              onClick={() => {
+                triggerHaptic("light");
+                setIsWalletOpen(true);
+              }}
+              className="flex items-center gap-2 bg-gradient-to-r from-neutral-900 to-neutral-800 border border-neutral-700 hover:border-yellow-500/50 px-3 py-1.5 rounded-full shadow transition"
+            >
+              <Wallet className="w-4 h-4 text-yellow-400" />
+              <div className="text-right">
+                <div className="text-xs font-black text-white">{balance.toLocaleString()}</div>
+                <div className="text-[9px] font-bold text-yellow-400 leading-none">ETB</div>
+              </div>
+            </button>
+          </div>
         </header>
 
         {/* Hero Card */}
@@ -235,6 +267,12 @@ export const LobbyView: React.FC = () => {
 
       {/* Wallet Modal */}
       <WalletModal isOpen={isWalletOpen} onClose={() => setIsWalletOpen(false)} />
+
+      {/* Rules & Guide Modal */}
+      <InstructionsModal isOpen={isInstructionsOpen} onClose={() => setIsInstructionsOpen(false)} />
+
+      {/* Admin Control Center Modal */}
+      <AdminModal isOpen={isAdminOpen} onClose={() => setIsAdminOpen(false)} token={token} />
     </div>
   );
 };

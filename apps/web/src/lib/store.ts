@@ -48,6 +48,9 @@ interface GameStore {
 
   privateHand: Array<{ id: string; code: string; isPrintedJoker?: boolean }> | null;
   setPrivateHand: (hand: Array<{ id: string; code: string; isPrintedJoker?: boolean }> | null) => void;
+  reorderHand: (newHand: Array<{ id: string; code: string; isPrintedJoker?: boolean }>) => void;
+  moveCard: (cardId: string, direction: "left" | "right") => void;
+  sortHand: (by: "suit" | "rank", calledJokerCode?: string | null) => void;
 
   tableMelds: Meld[];
   setTableMelds: (melds: Meld[]) => void;
@@ -84,6 +87,67 @@ export const useGameStore = create<GameStore>((set) => ({
 
   privateHand: null,
   setPrivateHand: (privateHand) => set({ privateHand }),
+  reorderHand: (reordered) => set({ privateHand: reordered }),
+  moveCard: (cardId, direction) =>
+    set((state) => {
+      if (!state.privateHand) return state;
+      const idx = state.privateHand.findIndex((c) => c.id === cardId);
+      if (idx === -1) return state;
+
+      const targetIdx = direction === "left" ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= state.privateHand.length) return state;
+
+      const copy = [...state.privateHand];
+      const temp = copy[idx]!;
+      copy[idx] = copy[targetIdx]!;
+      copy[targetIdx] = temp;
+      return { privateHand: copy };
+    }),
+  sortHand: (by, calledJokerCode) =>
+    set((state) => {
+      if (!state.privateHand) return state;
+      const rankOrder: Record<string, number> = {
+        "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9, "10": 10,
+        J: 11, Q: 12, K: 13, A: 14, JOKER: 99,
+      };
+      const suitOrder: Record<string, number> = { S: 1, H: 2, C: 3, D: 4, JOKER: 99 };
+
+      const parseCard = (c: { code: string; isPrintedJoker?: boolean }) => {
+        if (c.isPrintedJoker || c.code === "JOKER") {
+          return { rank: "JOKER", rankVal: 99, suit: "JOKER", suitVal: 99, isWild: true };
+        }
+        const isCalled = calledJokerCode === c.code;
+        const suit = c.code.slice(-1);
+        const rank = c.code.slice(0, -1);
+        return {
+          rank,
+          rankVal: rankOrder[rank] || 0,
+          suit,
+          suitVal: suitOrder[suit] || 0,
+          isWild: isCalled,
+        };
+      };
+
+      const sorted = [...state.privateHand].sort((a, b) => {
+        const pa = parseCard(a);
+        const pb = parseCard(b);
+
+        // Put wildcards / jokers at the very right
+        if (pa.isWild && !pb.isWild) return 1;
+        if (!pa.isWild && pb.isWild) return -1;
+
+        if (by === "suit") {
+          if (pa.suitVal !== pb.suitVal) return pa.suitVal - pb.suitVal;
+          return pa.rankVal - pb.rankVal;
+        } else {
+          // by rank
+          if (pa.rankVal !== pb.rankVal) return pa.rankVal - pb.rankVal;
+          return pa.suitVal - pb.suitVal;
+        }
+      });
+
+      return { privateHand: sorted };
+    }),
 
   tableMelds: [],
   setTableMelds: (tableMelds) => set({ tableMelds }),

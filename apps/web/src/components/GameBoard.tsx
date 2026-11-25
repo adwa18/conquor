@@ -6,8 +6,9 @@ import { getSocket } from "../lib/socket";
 import { CardView } from "./CardView";
 import { MoveType, TurnPhase } from "@conquor/shared";
 import { triggerHaptic } from "../lib/telegram";
-import { Clock, Trophy, AlertTriangle, ArrowLeft } from "lucide-react";
+import { Clock, Trophy, AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, HelpCircle } from "lucide-react";
 import { ResultsModal } from "./ResultsModal";
+import { InstructionsModal } from "./InstructionsModal";
 
 export const GameBoard: React.FC = () => {
   const {
@@ -23,9 +24,14 @@ export const GameBoard: React.FC = () => {
     turnTimer,
     setActiveRoom,
     setMatchState,
+    reorderHand,
+    moveCard,
+    sortHand,
   } = useGameStore();
 
   const [timeLeft, setTimeLeft] = useState(15);
+  const [draggedCardId, setDraggedCardId] = useState<string | null>(null);
+  const [isRulesOpen, setIsRulesOpen] = useState(false);
 
   const socket = getSocket(token || undefined);
 
@@ -113,16 +119,32 @@ export const GameBoard: React.FC = () => {
           </div>
         </div>
 
-        {/* Turn Timer Badge */}
-        <div
-          className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-black border ${
-            isMyTurn
-              ? "bg-yellow-500 text-black border-yellow-400 animate-pulse"
-              : "bg-black/60 text-neutral-300 border-neutral-700"
-          }`}
-        >
-          <Clock className="w-3.5 h-3.5" />
-          <span>{timeLeft}s</span>
+        <div className="flex items-center gap-2">
+          {/* Rules Helper Button */}
+          <button
+            onClick={() => {
+              triggerHaptic("light");
+              setIsRulesOpen(true);
+            }}
+            className="p-1 rounded-lg hover:bg-white/10 text-neutral-300 hover:text-yellow-400 transition"
+            title="Game Rules"
+          >
+            <HelpCircle className="w-4 h-4" />
+          </button>
+
+          {/* Turn Timer Badge */}
+          <div
+            className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-black border transition-all ${
+              isMyTurn
+                ? timeLeft <= 5
+                  ? "bg-red-600 text-white border-red-500 animate-urgent"
+                  : "bg-yellow-500 text-black border-yellow-400 animate-pulse"
+                : "bg-black/60 text-neutral-300 border-neutral-700"
+            }`}
+          >
+            <Clock className="w-3.5 h-3.5" />
+            <span>{timeLeft}s</span>
+          </div>
         </div>
       </header>
 
@@ -300,11 +322,62 @@ export const GameBoard: React.FC = () => {
           </button>
         </div>
 
-        {/* Cards Carousel / Fan */}
+        {/* Card Reordering & Sorting Toolbar */}
+        <div className="flex items-center justify-between px-2 pb-1.5 text-xs flex-wrap gap-1">
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => {
+                triggerHaptic("light");
+                sortHand("suit", matchState?.calledJoker);
+              }}
+              className="bg-neutral-900/90 hover:bg-neutral-800 text-neutral-300 hover:text-white px-2.5 py-1 rounded-lg text-[10px] font-bold border border-white/10 flex items-center gap-1 transition active:scale-95 shadow"
+            >
+              ♠♥♦♣ Sort Suit
+            </button>
+            <button
+              onClick={() => {
+                triggerHaptic("light");
+                sortHand("rank", matchState?.calledJoker);
+              }}
+              className="bg-neutral-900/90 hover:bg-neutral-800 text-neutral-300 hover:text-white px-2.5 py-1 rounded-lg text-[10px] font-bold border border-white/10 flex items-center gap-1 transition active:scale-95 shadow"
+            >
+              2..A Sort Rank
+            </button>
+          </div>
+
+          {/* Shift Selected Card Left/Right */}
+          {selectedCardIds.length === 1 && (
+            <div className="flex items-center gap-1 bg-black/50 px-2 py-0.5 rounded-lg border border-white/10">
+              <span className="text-[10px] text-neutral-400 font-bold">Shift:</span>
+              <button
+                onClick={() => {
+                  triggerHaptic("light");
+                  moveCard(selectedCardIds[0]!, "left");
+                }}
+                className="bg-neutral-800 hover:bg-neutral-700 text-white p-1 rounded-md border border-white/10 active:scale-90 transition"
+                title="Shift Left"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => {
+                  triggerHaptic("light");
+                  moveCard(selectedCardIds[0]!, "right");
+                }}
+                className="bg-neutral-800 hover:bg-neutral-700 text-white p-1 rounded-md border border-white/10 active:scale-90 transition"
+                title="Shift Right"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Cards Carousel / Fan with Drag-and-Drop Reordering */}
         <div className="bg-black/40 backdrop-blur rounded-2xl p-2 border border-white/10 overflow-x-auto">
           <div className="flex gap-1.5 justify-start sm:justify-center min-w-max px-2 py-1">
             {privateHand && privateHand.length > 0 ? (
-              privateHand.map((card) => {
+              privateHand.map((card, idx) => {
                 const isSelected = selectedCardIds.includes(card.id);
                 const isCalled = matchState?.calledJoker === card.code;
                 const isWildCard = card.isPrintedJoker || isCalled;
@@ -317,6 +390,24 @@ export const GameBoard: React.FC = () => {
                     isSelected={isSelected}
                     isCalledJoker={isCalled}
                     isWild={isWildCard}
+                    draggable={true}
+                    animationDelay={idx * 25}
+                    onDragStart={() => setDraggedCardId(card.id)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => {
+                      if (draggedCardId && draggedCardId !== card.id && privateHand) {
+                        const fromIdx = privateHand.findIndex((c) => c.id === draggedCardId);
+                        const toIdx = privateHand.findIndex((c) => c.id === card.id);
+                        if (fromIdx !== -1 && toIdx !== -1) {
+                          const copy = [...privateHand];
+                          const [moved] = copy.splice(fromIdx, 1);
+                          copy.splice(toIdx, 0, moved!);
+                          reorderHand(copy);
+                          triggerHaptic("medium");
+                        }
+                      }
+                      setDraggedCardId(null);
+                    }}
                     onClick={() => toggleCardSelection(card.id)}
                   />
                 );
@@ -330,6 +421,9 @@ export const GameBoard: React.FC = () => {
 
       {/* Results Modal */}
       <ResultsModal />
+
+      {/* Instructions & Rulebook Modal */}
+      <InstructionsModal isOpen={isRulesOpen} onClose={() => setIsRulesOpen(false)} />
     </div>
   );
 };

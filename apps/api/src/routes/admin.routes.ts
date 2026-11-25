@@ -3,6 +3,7 @@ import { requireAdmin, type AuthenticatedRequest } from "../auth/jwt.js";
 import { defaultLedgerStore } from "../prisma-ledger.js";
 import { WalletService } from "@conquor/wallet";
 import { getPrisma } from "../db.js";
+import { roomManager } from "../socket/room-manager.js";
 
 export const adminRouter = Router();
 const walletService = new WalletService(defaultLedgerStore);
@@ -100,4 +101,95 @@ adminRouter.get("/stats", requireAdmin, async (_req, res) => {
     totalHouseCommission: 0,
     totalReserveContributions: 0,
   });
+});
+
+/**
+ * Toggle user ban status
+ */
+adminRouter.post("/users/:id/toggle-ban", requireAdmin, async (req, res) => {
+  const { id } = req.params;
+  const prisma = getPrisma();
+  if (!prisma) {
+    res.json({ success: true, message: "Ban toggled (mock mode)" });
+    return;
+  }
+
+  try {
+    const user = await (prisma as any).user.findUnique({ where: { id } });
+    if (!user) {
+      res.status(404).json({ error: "User not found" });
+      return;
+    }
+
+    const updated = await (prisma as any).user.update({
+      where: { id },
+      data: { isBanned: !user.isBanned },
+    });
+
+    res.json({ success: true, isBanned: updated.isBanned });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+/**
+ * Inspect recent matches
+ */
+adminRouter.get("/matches", requireAdmin, async (_req, res) => {
+  const prisma = getPrisma();
+  if (!prisma) {
+    res.json({ matches: [] });
+    return;
+  }
+
+  try {
+    const matches = await (prisma as any).match.findMany({
+      include: {
+        settlement: true,
+        players: { include: { user: true } },
+      },
+      take: 50,
+      orderBy: { createdAt: "desc" },
+    });
+    res.json({ matches });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+/**
+ * Inspect active rooms in memory
+ */
+adminRouter.get("/rooms", requireAdmin, (_req, res) => {
+  const rooms = roomManager.getPublicRooms();
+  res.json({ rooms });
+});
+
+/**
+ * Inspect reserve transactions and totals
+ */
+adminRouter.get("/reserve", requireAdmin, async (_req, res) => {
+  const prisma = getPrisma();
+  if (!prisma) {
+    res.json({ reserveBalance: 5000, transactions: [] });
+    return;
+  }
+
+  try {
+    const transactions = await (prisma as any).reserveTransaction.findMany({
+      take: 100,
+      orderBy: { createdAt: "desc" },
+    });
+
+    const sum = await (prisma as any).reserveTransaction.aggregate({
+      _sum: { amount: true },
+    });
+
+    res.json({
+      reserveBalance: sum._sum.amount || 0,
+      transactions,
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
 });

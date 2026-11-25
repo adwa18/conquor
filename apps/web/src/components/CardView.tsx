@@ -12,6 +12,11 @@ interface CardViewProps {
   onClick?: () => void;
   small?: boolean;
   faceDown?: boolean;
+  draggable?: boolean;
+  onDragStart?: (e: React.DragEvent) => void;
+  onDragOver?: (e: React.DragEvent) => void;
+  onDrop?: (e: React.DragEvent) => void;
+  animationDelay?: number;
 }
 
 const SUIT_SYMBOLS: Record<string, { symbol: string; color: string }> = {
@@ -29,6 +34,11 @@ export const CardView: React.FC<CardViewProps> = ({
   onClick,
   small = false,
   faceDown = false,
+  draggable = false,
+  onDragStart,
+  onDragOver,
+  onDrop,
+  animationDelay = 0,
 }) => {
   const handleClick = () => {
     if (onClick) {
@@ -37,10 +47,13 @@ export const CardView: React.FC<CardViewProps> = ({
     }
   };
 
+  const delayStyle = animationDelay ? { animationDelay: `${animationDelay}ms` } : undefined;
+
   if (faceDown) {
     return (
       <div
-        className={`relative rounded-lg bg-gradient-to-br from-blue-900 to-indigo-950 border-2 border-indigo-400 card-shadow flex items-center justify-center transition-all ${
+        style={delayStyle}
+        className={`relative rounded-lg bg-gradient-to-br from-blue-900 to-indigo-950 border-2 border-indigo-400 card-shadow flex items-center justify-center transition-all duration-200 hover:scale-105 active:scale-95 ${
           small ? "w-10 h-14" : "w-14 h-20 sm:w-16 sm:h-24"
         }`}
       >
@@ -60,8 +73,13 @@ export const CardView: React.FC<CardViewProps> = ({
     return (
       <div
         onClick={handleClick}
-        className={`relative rounded-lg bg-gradient-to-br from-amber-100 via-amber-50 to-yellow-200 border-2 card-shadow cursor-pointer transition-all flex flex-col justify-between p-1 select-none ${
-          isSelected ? "card-selected border-yellow-500" : "border-amber-400"
+        draggable={draggable}
+        onDragStart={onDragStart}
+        onDragOver={onDragOver}
+        onDrop={onDrop}
+        style={delayStyle}
+        className={`relative rounded-lg bg-gradient-to-br from-amber-100 via-amber-50 to-yellow-200 border-2 card-shadow cursor-pointer transition-all duration-200 flex flex-col justify-between p-1 select-none animate-deal ${
+          isSelected ? "card-selected border-yellow-500 -translate-y-3 scale-105" : "border-amber-400 hover:-translate-y-1"
         } ${isWild ? "wild-glow" : ""} ${
           small ? "w-10 h-14" : "w-14 h-20 sm:w-16 sm:h-24"
         }`}
@@ -85,8 +103,13 @@ export const CardView: React.FC<CardViewProps> = ({
   return (
     <div
       onClick={handleClick}
-      className={`relative rounded-lg bg-white card-shadow cursor-pointer transition-all flex flex-col justify-between p-1 select-none ${
-        isSelected ? "card-selected border-2 border-yellow-500" : "border border-neutral-300"
+      draggable={draggable}
+      onDragStart={onDragStart}
+      onDragOver={onDragOver}
+      onDrop={onDrop}
+      style={delayStyle}
+      className={`relative rounded-lg bg-white card-shadow cursor-pointer transition-all duration-200 flex flex-col justify-between p-1 select-none animate-deal ${
+        isSelected ? "card-selected border-2 border-yellow-500 -translate-y-3 scale-105 shadow-xl" : "border border-neutral-300 hover:-translate-y-1"
       } ${isWild ? "wild-glow border-yellow-400" : ""} ${
         small ? "w-10 h-14 text-xs" : "w-14 h-20 sm:w-16 sm:h-24 text-sm"
       }`}
