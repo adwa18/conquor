@@ -8,6 +8,7 @@ export interface MeldValidationResult {
   type?: MeldType;
   error?: string;
   jokerMappings?: JokerMappingInternal[];
+  aceAsLow?: boolean;
 }
 
 // Convert rank to numeric run values:
@@ -88,7 +89,7 @@ export function validateSet(
 export function validateRun(
   cards: GameCard[],
   calledJokerCode: CardCode | null
-): { valid: boolean; type?: MeldType; error?: string; jokerMappings?: JokerMappingInternal[] } {
+): { valid: boolean; type?: MeldType; error?: string; jokerMappings?: JokerMappingInternal[]; aceAsLow?: boolean } {
   if (cards.length < 3) {
     return { valid: false, error: "Runs must have at least 3 cards" };
   }
@@ -200,6 +201,7 @@ export function validateRun(
         valid: true,
         type: MeldType.SEQUENCE,
         jokerMappings: mappings,
+        aceAsLow,
       };
     }
   }
@@ -235,16 +237,25 @@ export function validateMeld(cards: GameCard[], calledJokerCode: CardCode | null
 
 /**
  * Calculates point value of meld cards for the 41-point opening requirement.
- * Rule 6: Ace = 14 (opening), J=11, Q=12, K=13, number cards = face value.
- * Jokers have no point value (0 points) for opening calculations.
+ * Ace = 14 in high sequences (e.g. Q-K-A, J-Q-K-A), and 1 in low sequences (A-2-3) or sets (A-A-A).
+ * K=13, Q=12, J=11, number cards = face value.
+ * Jokers (printed & called) have 0 points for opening calculations.
  */
 export function getMeldPoints(meldCards: GameCard[], calledJokerCode: CardCode | null): number {
+  const validation = validateMeld(meldCards, calledJokerCode);
+  const isHighAceRun = validation.valid && validation.type === MeldType.SEQUENCE && validation.aceAsLow === false;
+
   let total = 0;
   for (const card of meldCards) {
     if (isWild(card, calledJokerCode)) {
       continue; // 0 points
     }
-    total += getRankValue(card.code);
+    const rank = getCardRank(card.code);
+    if (rank === "A") {
+      total += isHighAceRun ? 14 : 1;
+    } else {
+      total += getRankValue(card.code);
+    }
   }
   return total;
 }

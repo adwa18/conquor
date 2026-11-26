@@ -126,8 +126,10 @@ export function initGame(params: {
 
 /**
  * Advances the turn to the next active player.
+ * When `isTimeout` is true, increments `consecutiveTimeouts` for the player who timed out
+ * instead of resetting it to 0.
  */
-export function advanceTurn(state: GameState): GameState {
+export function advanceTurn(state: GameState, isTimeout = false): GameState {
   const currentIdx = state.players.findIndex((p) => p.userId === state.currentTurnUserId);
   const n = state.players.length;
 
@@ -140,15 +142,19 @@ export function advanceTurn(state: GameState): GameState {
 
   const nextPlayer = state.players[nextIdx]!;
 
-  // Reset per-turn flags for all players; reset consecutiveTimeouts for the player who just completed their turn
+  // Reset per-turn flags for all players; update consecutiveTimeouts for the player who just finished
   const updatedPlayers = state.players.map((p) => ({
     ...p,
     hasOpenedThisTurn: false,
     hasDrawnThisTurn: false,
     hasDiscardedThisTurn: false,
     unopenedDrawnDiscardCard: null,
-    // Reset timeout counter for the player who successfully completed their turn
-    consecutiveTimeouts: p.userId === state.currentTurnUserId ? 0 : p.consecutiveTimeouts,
+    consecutiveTimeouts:
+      p.userId === state.currentTurnUserId
+        ? isTimeout
+          ? p.consecutiveTimeouts + 1
+          : 0
+        : p.consecutiveTimeouts,
   }));
 
   return {

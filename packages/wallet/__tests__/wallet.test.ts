@@ -109,7 +109,7 @@ describe("Wallet & Settlement Service", () => {
     expect(await walletService.getBalance(winnerId)).toBe(360);
   });
 
-  it("settles 2x double win: pot 400, house 40, winner gets 720, reserve contributes 360", async () => {
+  it("settles 2x double win (self-funded): effective pot 700, house 70, winner gets 630", async () => {
     const winnerId = "winner-dobe";
     const summary = await settlementService.settleMatch({
       matchId: "match-dobe",
@@ -121,10 +121,10 @@ describe("Wallet & Settlement Service", () => {
       participantUserIds: [winnerId, "p2", "p3", "p4"],
     });
 
-    expect(summary.potAmount).toBe(400);
-    expect(summary.houseCut).toBe(40);
-    expect(summary.payoutAmount).toBe(720);
-    expect(summary.reserveContribution).toBe(360);
-    expect(await walletService.getBalance(winnerId)).toBe(720);
+    expect(summary.potAmount).toBe(700);
+    expect(summary.houseCut).toBe(70);
+    expect(summary.payoutAmount).toBe(630);
+    expect(summary.reserveContribution).toBe(0);
+    expect(await walletService.getBalance(winnerId)).toBe(630);
   });
 });

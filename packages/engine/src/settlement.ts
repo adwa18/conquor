@@ -15,25 +15,28 @@ export function calculatePot(stake: StakeAmount, playerCount: number): number {
 export function calculateSettlement(
   pot: number,
   multiplier: number,
-  houseCommissionRate = 0.1
+  houseCommissionRate = 0.1,
+  playerCount?: number,
+  stake?: number
 ): SettlementResult {
-  const houseCut = Math.round(pot * houseCommissionRate * 100) / 100;
-  const basePool = Math.round((pot - houseCut) * 100) / 100;
-
   const validMultiplier = Math.min(2, Math.max(1, multiplier));
-  const netPayout = Math.round(basePool * validMultiplier * 100) / 100;
 
-  let reserveContribution = 0;
-  if (validMultiplier === 2) {
-    // Additional payout beyond the pot is funded by platform reserve
-    reserveContribution = Math.round((netPayout - basePool) * 100) / 100;
-  }
+  // Option 1A (Self-Funded 2x Pot):
+  // On a 1x win, pot = stake * N.
+  // On a 2x win, losers lose 2x stake and winner's 1x stake is in play -> effectivePot = (2N - 1) * stake.
+  const effectivePot =
+    validMultiplier === 2 && playerCount && stake
+      ? (2 * playerCount - 1) * stake
+      : pot;
+
+  const houseCut = Math.round(effectivePot * houseCommissionRate * 100) / 100;
+  const netPayout = Math.round((effectivePot - houseCut) * 100) / 100;
 
   return {
-    potAmount: pot,
+    potAmount: effectivePot,
     houseCut,
     netPayout,
     multiplier: validMultiplier,
-    reserveContribution,
+    reserveContribution: 0, // 100% self-funded by losers' advance reserve deposits
   };
 }

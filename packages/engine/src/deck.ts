@@ -211,11 +211,11 @@ export function generateProvableShuffleSeeds(clientSeed = ""): {
   deckSeed: string;
   shuffleProof: string;
 } {
+  const randomWords = new Uint32Array(8);
+  globalThis.crypto.getRandomValues(randomWords);
   let serverSeed = "";
-  for (let i = 0; i < 8; i++) {
-    serverSeed += Math.floor(Math.random() * 0xffffffff)
-      .toString(16)
-      .padStart(8, "0");
+  for (let i = 0; i < randomWords.length; i++) {
+    serverSeed += randomWords[i]!.toString(16).padStart(8, "0");
   }
   const serverSeedHash = sha256Sync(serverSeed);
   const deckSeed = sha256Sync(`${serverSeed}:${clientSeed || "conquor"}`);

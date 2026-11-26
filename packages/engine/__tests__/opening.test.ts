@@ -15,13 +15,30 @@ describe("Opening Module (41+ Points Rule)", () => {
     expect(res.totalPoints).toBe(39);
   });
 
-  it("accepts melds totaling 41 or more points", () => {
-    // 3 Kings (39) + 3 Aces (42) = 81 points
+  it("accepts melds totaling 41 or more points (Ace = 1 in sets)", () => {
+    // 3 Kings (39) + 3 Aces (3) = 42 points
     const meld1 = [c("KH", "1"), c("KD", "2"), c("KS", "3")];
     const meld2 = [c("AH", "4"), c("AD", "5"), c("AS", "6")];
     const res = validateOpening([meld1, meld2], null);
     expect(res.valid).toBe(true);
-    expect(res.totalPoints).toBe(39 + 42);
+    expect(res.totalPoints).toBe(39 + 3);
+  });
+
+  it("scores Ace as 1 in A-A-A set and A-2-3 low run, and 14 in J-Q-K-A high run", () => {
+    // A-A-A set = 1+1+1 = 3 pts (insufficient to open)
+    const setRes = validateOpening([[c("AH", "1"), c("AD", "2"), c("AS", "3")]], null);
+    expect(setRes.valid).toBe(false);
+    expect(setRes.totalPoints).toBe(3);
+
+    // A-2-3 low run = 1+2+3 = 6 pts (insufficient to open)
+    const lowRunRes = validateOpening([[c("AS", "1"), c("2S", "2"), c("3S", "3")]], null);
+    expect(lowRunRes.valid).toBe(false);
+    expect(lowRunRes.totalPoints).toBe(6);
+
+    // J-Q-K-A high run = 11+12+13+14 = 50 pts (valid opening)
+    const highRunRes = validateOpening([[c("JS", "1"), c("QS", "2"), c("KS", "3"), c("AS", "4")]], null);
+    expect(highRunRes.valid).toBe(true);
+    expect(highRunRes.totalPoints).toBe(50);
   });
 
   it("handles exact 41 points scenario", () => {

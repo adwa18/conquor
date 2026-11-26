@@ -465,7 +465,12 @@ export function replaceJoker(
  * Rule 17: Closed player drawing discard must open this turn.
  * Rule 24: Standard turn ends with a discard.
  */
-export function discard(state: GameState, userId: string, cardId: string): ActionResult {
+export function discard(
+  state: GameState,
+  userId: string,
+  cardId: string,
+  isTimeout = false
+): ActionResult {
   const player = getActivePlayer(state, userId);
   if (!player) return { success: false, error: "Not player's turn" };
 
@@ -502,7 +507,7 @@ export function discard(state: GameState, userId: string, cardId: string): Actio
     discardPile: newDiscardPile,
   };
 
-  const nextState = advanceTurn(stateAfterDiscard);
+  const nextState = advanceTurn(stateAfterDiscard, isTimeout);
 
   return {
     success: true,
@@ -533,7 +538,7 @@ export function autoDiscard(state: GameState, userId: string): ActionResult {
     cardToDiscard = player.hand[idx]!;
   }
 
-  const res = discard(state, userId, cardToDiscard.id);
+  const res = discard(state, userId, cardToDiscard.id, true);
   if (res.success && res.events) {
     res.events.unshift({
       type: "AUTO_DISCARDED",

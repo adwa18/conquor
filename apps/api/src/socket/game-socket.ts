@@ -47,6 +47,8 @@ const countdownTimers = new Map<string, NodeJS.Timeout>();
 const rule17Timers = new Map<string, NodeJS.Timeout>();
 /** Per-room called-joker choice timer. roomId -> NodeJS.Timeout */
 const jokerChoiceTimers = new Map<string, NodeJS.Timeout>();
+/** Pending Game 1 Seat-0 called-joker callback. roomId -> resolve callback */
+const game1JokerResolvers = new Map<string, () => void>();
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -89,6 +91,7 @@ export function setupGameSocket(io: Server): void {
         return;
       }
 
+      const prevPlayerCount = targetRoom.players.length;
       const joinRes = roomManager.joinRoom(roomId, {
         userId: user.userId,
         username: user.username,
@@ -98,6 +101,11 @@ export function setupGameSocket(io: Server): void {
       if (!joinRes.success || !joinRes.room) {
         socket.emit("error_message", { message: joinRes.error });
         return;
+      }
+
+      // Reset room streak if a new player joined
+      if (joinRes.room.players.length !== prevPlayerCount) {
+        roomManager.resetStreak(roomId);
       }
 
       currentRoomId = roomId;
@@ -287,13 +295,16 @@ export function setupGameSocket(io: Server): void {
       await startMatchForRoom(io, room);
     });
 
-    // ── choose_called_joker (winner's post-match choice) ─────────────────────
+    // ── choose_called_joker (Game 1 Seat 0 or subsequent match winner) ──────
     socket.on("choose_called_joker", (data: { rule: CalledJokerRule }) => {
       if (!currentRoomId) return;
       const room = roomManager.getRoom(currentRoomId);
       if (!room) return;
-      // Only the previous match winner may respond
-      if (room.previousWinnerUserId !== user.userId) return;
+
+      const isAuthorized = room.previousWinnerUserId
+        ? room.previousWinnerUserId === user.userId
+        : room.players[0]?.userId === user.userId;
+      if (!isAuthorized) return;
 
       if (jokerChoiceTimers.has(currentRoomId)) {
         clearTimeout(jokerChoiceTimers.get(currentRoomId)!);
@@ -306,6 +317,13 @@ export function setupGameSocket(io: Server): void {
       room.nextCalledJokerRule = rule;
 
       io.to(currentRoomId).emit("called_joker_chosen", { rule });
+
+      // If Game 1 is waiting on Seat 0's choice, start dealing immediately
+      const resolver = game1JokerResolvers.get(currentRoomId);
+      if (resolver) {
+        game1JokerResolvers.delete(currentRoomId);
+        resolver();
+      }
     });
 
     // ── game_action ──────────────────────────────────────────────────────────
@@ -525,7 +543,9 @@ async function startMatchForRoom(io: Server, room: GameRoom): Promise<void> {
       });
       // Rollback all already-locked stakes
       for (const lockedUserId of lockedFor) {
-        await walletService.refundStake(lockedUserId, totalLockPerPlayer, room.id).catch(() => {});
+        await walletService
+          .refundStake(lockedUserId, totalLockPerPlayer, room.id)
+          .catch((err) => console.error("[WalletRollbackError]", { lockedUserId, roomId: room.id, err }));
       }
       room.status = RoomState.WAITING;
       return;
@@ -539,11 +559,36 @@ async function startMatchForRoom(io: Server, room: GameRoom): Promise<void> {
         message: `Failed to lock stake for ${p.username || p.userId}. Match cancelled.`,
       });
       for (const lockedUserId of lockedFor) {
-        await walletService.refundStake(lockedUserId, totalLockPerPlayer, room.id).catch(() => {});
+        await walletService
+          .refundStake(lockedUserId, totalLockPerPlayer, room.id)
+          .catch((rbErr) => console.error("[WalletRollbackError]", { lockedUserId, roomId: room.id, err: rbErr }));
       }
       room.status = RoomState.WAITING;
       return;
     }
+  }
+
+  // 1b. Game 1: Seat 0 chooses the Called Joker rule (15s prompt; defaults to SAME on timeout)
+  if (!room.previousWinnerUserId && room.players[0]) {
+    const seat0 = room.players[0];
+    await new Promise<void>((resolve) => {
+      game1JokerResolvers.set(room.id, resolve);
+      io.to(seat0.socketId).emit("choose_called_joker_prompt", {
+        message: "Game 1: Choose Called Joker rule (15s or defaults to SAME).",
+        options: Object.values(CalledJokerRule),
+      });
+
+      const timer = setTimeout(() => {
+        jokerChoiceTimers.delete(room.id);
+        if (game1JokerResolvers.has(room.id)) {
+          game1JokerResolvers.delete(room.id);
+          room.nextCalledJokerRule = CalledJokerRule.SAME;
+          io.to(room.id).emit("called_joker_chosen", { rule: CalledJokerRule.SAME });
+          resolve();
+        }
+      }, 15000);
+      jokerChoiceTimers.set(room.id, timer);
+    });
   }
 
   // 2. Start game
@@ -621,16 +666,11 @@ function startActionPhaseTimer(io: Server, room: GameRoom, userId: string): void
       }
     }
 
-    // Auto-discard
+    // Auto-discard (increments consecutiveTimeouts inside advanceTurn)
     const autoRes = autoDiscard(room.activeGame, userId);
     if (autoRes.success && autoRes.newState) {
       room.activeGame = autoRes.newState;
-
-      // Track consecutive timeouts
       const player = room.activeGame.players.find((p) => p.userId === userId);
-      if (player) {
-        (player as any).consecutiveTimeouts = ((player as any).consecutiveTimeouts || 0) + 1;
-      }
 
       sendGameState(io, room);
 
@@ -640,7 +680,7 @@ function startActionPhaseTimer(io: Server, room: GameRoom, userId: string): void
       }
 
       // 2 consecutive timeouts → auto-forfeit
-      if (player && (player as any).consecutiveTimeouts >= 2) {
+      if (player && player.consecutiveTimeouts >= 2) {
         const forfeitRes = forfeit(room.activeGame, userId);
         if (forfeitRes.success && forfeitRes.newState) {
           room.activeGame = forfeitRes.newState;
@@ -716,16 +756,20 @@ async function finishMatch(io: Server, room: GameRoom): Promise<void> {
   });
 
   // Refund winner's 1x advance reserve deposit
-  await walletService.refundStake(winnerUserId, game.stake, game.matchId).catch(() => {});
+  await walletService
+    .refundStake(winnerUserId, game.stake, game.matchId)
+    .catch((err) => console.error("[WalletRefundError]", { userId: winnerUserId, matchId: game.matchId, err }));
 
   // Handle advance reserve deposit for remaining players:
   // - If 1x win: non-forfeited active losers are refunded their 1x advance deposit (they only lose 1x bet).
-  // - If 2x win: advance deposit is consumed (losers lose 2x bet, funding the 2x payout / reserve).
+  // - If 2x win: advance deposit is consumed (losers lose 2x bet, self-funding the 2x payout).
   // - Forfeited players: advance deposit is NEVER refunded (they lose 2x, preventing rage-quit / streak-dodge abuse).
   if (effectiveMultiplier === 1) {
     for (const p of game.players) {
       if (p.userId !== winnerUserId && p.status !== PlayerStatus.FORFEITED) {
-        await walletService.refundStake(p.userId, game.stake, game.matchId).catch(() => {});
+        await walletService
+          .refundStake(p.userId, game.stake, game.matchId)
+          .catch((err) => console.error("[WalletRefundError]", { userId: p.userId, matchId: game.matchId, err }));
       }
     }
   }
@@ -741,6 +785,9 @@ async function finishMatch(io: Server, room: GameRoom): Promise<void> {
     payout: settlement.payoutAmount,
     houseCut: settlement.houseCut,
     reserveContribution: settlement.reserveContribution,
+    serverSeed: game.serverSeed,
+    serverSeedHash: game.serverSeedHash,
+    shuffleProof: game.shuffleProof,
   });
 
   // Persist match end, settlement, win validation, replay, snapshot & reserve transactions

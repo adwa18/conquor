@@ -7,7 +7,13 @@ export class SettlementService {
 
   async settleMatch(input: MatchSettlementInput): Promise<MatchSettlementSummary> {
     const pot = calculatePot(input.stake, input.playerCount);
-    const settlement = calculateSettlement(pot, input.multiplier, 0.1);
+    const settlement = calculateSettlement(
+      pot,
+      input.multiplier,
+      0.1,
+      input.playerCount,
+      input.stake
+    );
 
     // Credit payout to winner
     await this.walletService.creditPayout(

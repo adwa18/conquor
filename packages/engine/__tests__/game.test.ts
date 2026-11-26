@@ -9,6 +9,7 @@ import {
   autoDiscard,
   forfeit,
   replaceJoker,
+  revertDrawnDiscard,
 } from "../src/actions.js";
 import type { GameCard, GameMeld } from "../src/types.js";
 
@@ -129,5 +130,59 @@ describe("Game Actions & State Flow", () => {
     expect(forfeitRes.success).toBe(true);
     expect(forfeitRes.newState!.status).toBe(MatchState.FINISHED);
     expect(forfeitRes.newState!.winnerId).toBe(players[1]!.userId);
+  });
+
+  it("autoDiscard increments consecutiveTimeouts up to 2 and normal discard resets it", () => {
+    let state = initGame({
+      matchId: "m1",
+      roomId: "r1",
+      players,
+      stake: 100,
+      seed: "fixed-seed-6",
+    });
+
+    // Turn 1: user-1 auto-discards -> consecutiveTimeouts = 1
+    state = autoDiscard(state, "user-1").newState!;
+    expect(state.players.find((p) => p.userId === "user-1")!.consecutiveTimeouts).toBe(1);
+
+    // user-2 draws & discards normally -> consecutiveTimeouts = 0
+    state = drawFromDeck(state, "user-2").newState!;
+    state = discard(state, "user-2", state.players[1]!.hand[0]!.id).newState!;
+    expect(state.players.find((p) => p.userId === "user-2")!.consecutiveTimeouts).toBe(0);
+
+    // Turn 2: user-1 draws & auto-discards again -> consecutiveTimeouts = 2
+    state = drawFromDeck(state, "user-1").newState!;
+    state = autoDiscard(state, "user-1").newState!;
+    expect(state.players.find((p) => p.userId === "user-1")!.consecutiveTimeouts).toBe(2);
+  });
+
+  it("Rule 17: revertDrawnDiscard returns card to top of discard pile and resets phase to DRAW", () => {
+    let state = initGame({
+      matchId: "m1",
+      roomId: "r1",
+      players,
+      stake: 100,
+      seed: "fixed-seed-7",
+    });
+
+    // user-1 discards a card
+    const discardedCard = state.players[0]!.hand[0]!;
+    state = discard(state, "user-1", discardedCard.id).newState!;
+
+    // user-2 (closed) draws from discard pile
+    state = drawFromDiscard(state, "user-2").newState!;
+    expect(state.turnPhase).toBe(TurnPhase.ACTION);
+    expect(state.players[1]!.unopenedDrawnDiscardCard?.id).toBe(discardedCard.id);
+
+    // user-2 tries to discard without opening -> blocked
+    const blockedDiscard = discard(state, "user-2", state.players[1]!.hand[0]!.id);
+    expect(blockedDiscard.success).toBe(false);
+
+    // revertDrawnDiscard restores card to discard pile and resets phase to DRAW
+    const reverted = revertDrawnDiscard(state, "user-2");
+    expect(reverted.success).toBe(true);
+    expect(reverted.newState!.turnPhase).toBe(TurnPhase.DRAW);
+    expect(reverted.newState!.discardPile[reverted.newState!.discardPile.length - 1]!.id).toBe(discardedCard.id);
+    expect(reverted.newState!.players[1]!.unopenedDrawnDiscardCard).toBeNull();
   });
 });
