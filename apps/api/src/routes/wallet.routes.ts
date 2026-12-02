@@ -1,16 +1,24 @@
 import { Router } from "express";
 import { requireAuth, type AuthenticatedRequest } from "../auth/jwt.js";
-import { defaultLedgerStore } from "../prisma-ledger.js";
+import { defaultLedgerStore, memoryLedger } from "../prisma-ledger.js";
 import { WalletService } from "@conquor/wallet";
 import { getPrisma } from "../db.js";
+import {
+  submitDepositRequest,
+  submitWithdrawalRequest,
+} from "../services/wallet-requests.js";
 
 export const walletRouter = Router();
 const walletService = new WalletService(defaultLedgerStore);
 
 walletRouter.get("/balance", requireAuth, async (req: AuthenticatedRequest, res) => {
-  const userId = req.user!.userId;
-  const balance = await walletService.getBalance(userId);
-  res.json({ balance, currency: "ETB" });
+  try {
+    const userId = req.user!.userId;
+    const balance = await walletService.getBalance(userId);
+    res.json({ balance, currency: "ETB" });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || "Failed to load wallet balance" });
+  }
 });
 
 walletRouter.get("/transactions", requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -22,37 +30,52 @@ walletRouter.get("/transactions", requireAuth, async (req: AuthenticatedRequest,
       const txs = await prisma.walletTransaction.findMany({
         where: { userId },
         orderBy: { createdAt: "desc" },
-        take: 50,
+        take: 100,
       });
-      res.json({ transactions: txs });
+      res.json({
+        transactions: txs.map((t) => ({
+          ...t,
+          amount: Number(t.amount),
+          balanceBefore: Number(t.balanceBefore),
+          balanceAfter: Number(t.balanceAfter),
+        })),
+      });
       return;
-    } catch {
-      // fallback
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || "Failed to fetch transactions" });
+      return;
     }
   }
 
-  res.json({ transactions: [] });
+  const devTxs = memoryLedger.transactions
+    .filter((t) => t.userId === userId)
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+    .slice(0, 100);
+  res.json({ transactions: devTxs });
 });
 
+/**
+ * Player withdrawal request endpoint (PENDING admin approval).
+ * Enforces min 300 ETB, max 3,000 ETB daily cap, max 1 request/day.
+ */
 walletRouter.post("/withdraw", requireAuth, async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.userId;
-  const { amount, phoneOrAccount } = req.body;
-
-  if (!amount || typeof amount !== "number" || amount <= 0) {
-    res.status(400).json({ error: "Invalid withdrawal amount" });
-    return;
-  }
+  const { amount, paymentMethod, accountOrPhone, phoneOrAccount, recipientName } = req.body;
 
   try {
-    const tx = await walletService.withdraw(
+    const result = await submitWithdrawalRequest({
       userId,
-      amount,
-      `User withdrawal request to: ${phoneOrAccount || "N/A"}`
-    );
-    res.json({
+      paymentMethod: paymentMethod || "TELEBIRR",
+      accountOrPhone: accountOrPhone || phoneOrAccount || "",
+      recipientName: recipientName || "",
+      amount: typeof amount === "string" ? Number(amount) : amount,
+    });
+
+    res.status(201).json({
       success: true,
-      transaction: tx,
-      message: "Withdrawal processed. Funds pending admin payout.",
+      transaction: result.transaction,
+      balance: result.balance,
+      message: result.message,
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
@@ -60,69 +83,27 @@ walletRouter.post("/withdraw", requireAuth, async (req: AuthenticatedRequest, re
 });
 
 /**
- * Player deposit endpoint with 10% First Deposit Bonus
+ * Player deposit request endpoint (PENDING admin review & approval).
+ * Enforces min 100 ETB; collects paymentMethod (Bank/Telebirr), senderName, amount, referenceNo.
  */
 walletRouter.post("/deposit", requireAuth, async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.userId;
-  const { amount, reference } = req.body;
-
-  if (!amount || typeof amount !== "number" || amount <= 0) {
-    res.status(400).json({ error: "Invalid deposit amount" });
-    return;
-  }
-
-  const prisma = getPrisma();
-  let isFirstDeposit = false;
-
-  if (prisma) {
-    try {
-      const priorDeposits = await (prisma as any).walletTransaction.count({
-        where: {
-          userId,
-          type: "DEPOSIT",
-          reference: { not: { contains: "Bonus" } },
-        },
-      });
-      isFirstDeposit = priorDeposits === 0;
-    } catch {
-      isFirstDeposit = false;
-    }
-  }
+  const { amount, paymentMethod, senderName, referenceNo, reference } = req.body;
 
   try {
-    // 1. Credit base deposit
-    const mainTx = await walletService.deposit(
+    const result = await submitDepositRequest({
       userId,
-      amount,
-      reference || "Player Wallet Deposit"
-    );
+      paymentMethod: paymentMethod || "TELEBIRR",
+      senderName: senderName || "",
+      amount: typeof amount === "string" ? Number(amount) : amount,
+      referenceNo: referenceNo || reference || "",
+    });
 
-    let bonusAmount = 0;
-    let bonusTx = null;
-
-    // 2. If first deposit, automatically grant 10% bonus
-    if (isFirstDeposit) {
-      bonusAmount = Math.round(amount * 0.1 * 100) / 100;
-      if (bonusAmount > 0) {
-        bonusTx = await walletService.deposit(
-          userId,
-          bonusAmount,
-          "First Deposit Bonus (10%)"
-        );
-      }
-    }
-
-    const currentBalance = await walletService.getBalance(userId);
-
-    res.json({
+    res.status(201).json({
       success: true,
-      baseAmount: amount,
-      bonusAmount,
-      totalCredited: amount + bonusAmount,
-      isFirstDeposit,
-      balance: currentBalance,
-      transaction: mainTx,
-      bonusTransaction: bonusTx,
+      transaction: result.transaction,
+      balance: result.balance,
+      message: result.message,
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
@@ -148,7 +129,7 @@ walletRouter.get("/referral", requireAuth, async (req: AuthenticatedRequest, res
   }
 
   try {
-    const user = await (prisma as any).user.findUnique({
+    const user = await prisma.user.findUnique({
       where: { id: userId },
       include: {
         referredUsers: {
@@ -173,7 +154,7 @@ walletRouter.get("/referral", requireAuth, async (req: AuthenticatedRequest, res
     const referredFriendsCount = referredFriends.length;
 
     // A friend is qualified once they have played at least 3 finished matches
-    const qualifiedFriends = referredFriends.filter((f: any) => f.matchPlayers?.length >= 3);
+    const qualifiedFriends = referredFriends.filter((f) => f.matchPlayers.length >= 3);
     const qualifiedFriendsCount = qualifiedFriends.length;
     const earnedRewards = qualifiedFriendsCount * 15; // 15 ETB per qualified friend
 

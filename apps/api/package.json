@@ -8,6 +8,8 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
+    "test": "vitest run",
+    "prisma:generate": "node -e \"const fs=require('fs'),cp=require('child_process');fs.mkdirSync('prisma',{recursive:true});fs.copyFileSync('../../prisma/schema.prisma','prisma/schema.prisma');try{cp.execSync('prisma generate',{stdio:'inherit'})}finally{fs.rmSync('prisma',{recursive:true,force:true})}\"",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

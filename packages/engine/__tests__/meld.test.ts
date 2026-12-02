@@ -71,15 +71,27 @@ describe("Meld Module", () => {
   });
 
   describe("Meld Points (Opening calculation)", () => {
-    it("sums cards accurately with Ace=14 and Jokers=0", () => {
-      const meld1 = [c("KH"), c("KD"), c("KS")]; // 13 * 3 = 39
-      expect(getMeldPoints(meld1, null)).toBe(39);
+    it("scores Ace=14 in high sequences (Q-K-A, J-Q-K-A) and Ace=1 in low runs (A-2-3) and sets (A-A-A)", () => {
+      const setKings = [c("KH"), c("KD"), c("KS")]; // 13 * 3 = 39
+      expect(getMeldPoints(setKings, null)).toBe(39);
 
-      const meld2 = [c("AH"), c("KH"), c("QH")]; // 14 + 13 + 12 = 39
-      expect(getMeldPoints(meld2, null)).toBe(39);
+      const highAce3 = [c("AH"), c("KH"), c("QH")]; // 14 + 13 + 12 = 39
+      expect(getMeldPoints(highAce3, null)).toBe(39);
 
-      const meldWithJoker = [c("AH"), c("JOKER"), c("QH")]; // 14 + 0 + 12 = 26
-      expect(getMeldPoints(meldWithJoker, null)).toBe(26);
+      const highAce4 = [c("JH"), c("QH"), c("KH"), c("AH")]; // 11 + 12 + 13 + 14 = 50
+      expect(getMeldPoints(highAce4, null)).toBe(50);
+
+      const highAceJoker = [c("AH"), c("JOKER"), c("QH")]; // 14 + 0 + 12 = 26
+      expect(getMeldPoints(highAceJoker, null)).toBe(26);
+
+      const lowAceRun = [c("AS"), c("2S"), c("3S")]; // 1 + 2 + 3 = 6
+      expect(getMeldPoints(lowAceRun, null)).toBe(6);
+
+      const lowAceSet3 = [c("AS"), c("AH"), c("AD")]; // 1 + 1 + 1 = 3
+      expect(getMeldPoints(lowAceSet3, null)).toBe(3);
+
+      const lowAceSet4 = [c("AS"), c("AH"), c("AD"), c("AC")]; // 1 * 4 = 4
+      expect(getMeldPoints(lowAceSet4, null)).toBe(4);
     });
   });
 

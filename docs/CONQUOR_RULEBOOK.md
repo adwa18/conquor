@@ -168,7 +168,7 @@ All currency values are rounded to 2 decimal places (`Math.round(x * 100) / 100`
   - $\text{Pot} = \text{Stake} \times N$
   - $\text{House Cut} = 10\% \times \text{Pot}$
   - $\text{Winner Payout} = 90\% \times \text{Pot}$
-  - Winner and all **non-forfeited** losers are refunded their $1\times$ Advance Reserve Deposit.
+  - Winner and **all losers (including forfeited players)** lose at most $1\times\text{stake}$ and are refunded their $1\times$ Advance Reserve Deposit after the match concludes.
 
 - **On a $2\times$ Win (Self-Funded):**
   - Each loser loses $2\times\text{stake}$ (both their $1\times$ pot stake and their $1\times$ advance deposit), and the winner puts in $1\times\text{stake}$ (getting their own $1\times$ advance deposit back).
@@ -193,14 +193,18 @@ All currency values are rounded to 2 decimal places (`Math.round(x * 100) / 100`
 - **In-Match Forfeit** (voluntary `leave_room` / `FORFEIT`, **2 consecutive action timeouts**, or **15-second disconnect** timeout):
   - The forfeiting player's hand cards are placed at the **bottom of the discard pile**.
   - Any melds the forfeiting player already laid on the table **remain on the table** for active players.
-  - **Financial Penalty:** The forfeiting player's $1\times$ stake stays in the pot and their $1\times$ Advance Reserve Deposit is **never refunded**, even if the match ends in a $1\times$ win (net loss = **$2\times\text{stake}$**).
+  - **Financial Rule:**
+    - In a **$1\times$ win**, the forfeiting player loses only their $1\times$ table stake (identical to any other loser) and their $1\times$ Advance Reserve Deposit is refunded once the match ends.
+    - In a **$2\times$ win**, all losers' $2\times$ stakes (table stake + advance deposit) go toward the self-funded $2\times$ winner payout.
   - If fewer than 2 active players remain after a forfeit, the last remaining active player **wins immediately** (`NORMAL` $1\times$, or $2\times$ if it triggers their 3rd consecutive room streak win).
 
 ---
 
-## 8. Platform Features & Bonuses
+## 8. Wallet Deposits, Withdrawals & Bonuses
 
-- **10% First Deposit Bonus:** A player's very first wallet deposit automatically receives an additional **+10% bonus** credited to their wallet.
+- **Deposits (Admin Reviewed):** Minimum deposit is **100 ETB**. Players submit their payment method (Bank or Telebirr), sender name, amount, and transaction reference number. Deposits enter `PENDING` status and are credited atomically upon Admin approval.
+- **Withdrawals (Admin Reviewed):** Minimum withdrawal is **300 ETB**, with a daily maximum limit of **3,000 ETB** and at most **1 withdrawal request per day** (`Africa/Addis_Ababa`, UTC+3). Players enter their Bank/Telebirr account, recipient name, and amount. Funds are held while `PENDING` and refunded if rejected.
+- **10% First Deposit Bonus:** Upon Admin approval of a player's very first deposit, an automatic **+10% bonus** is credited to their wallet.
 - **Referral Bonus (15 ETB Each):** When a referred friend joins using a player's referral link and completes **3 finished matches**, **both** the friend and the referrer receive a **15 ETB** wallet bonus (credited once per referred friend).
 - **Spectator Mode, Chat & Reactions:**
   - Players can spectate live `PLAYING` tables from the lobby; spectators see public table melds, pot, discard top, bottom card, and turn timers, while all player hands remain hidden.

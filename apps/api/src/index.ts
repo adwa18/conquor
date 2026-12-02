@@ -9,6 +9,9 @@ import { walletRouter } from "./routes/wallet.routes.js";
 import { adminRouter } from "./routes/admin.routes.js";
 import { roomsRouter } from "./routes/rooms.routes.js";
 import { setupGameSocket } from "./socket/game-socket.js";
+import { WalletService } from "@conquor/wallet";
+import { defaultLedgerStore } from "./prisma-ledger.js";
+import { settlementReconciliation } from "./services/reconciliation.js";
 
 const app = express();
 const server = http.createServer(app);
@@ -49,6 +52,7 @@ const io = new Server(server, {
 });
 
 setupGameSocket(io);
+settlementReconciliation.startBackgroundWorker(new WalletService(defaultLedgerStore));
 
 server.listen(config.port, () => {
   console.log(`[Conquor API] Server running on port ${config.port} (${config.nodeEnv})`);

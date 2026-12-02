@@ -1,11 +1,14 @@
 import { Router } from "express";
 import { validateTelegramInitData } from "../auth/telegram.js";
 import { signUserToken, requireAuth, type AuthenticatedRequest } from "../auth/jwt.js";
+import { isDevUserBanned } from "../auth/ban-check.js";
 import { getPrisma } from "../db.js";
+import { memoryLedger } from "../prisma-ledger.js";
+import { config } from "../config.js";
 
 export const authRouter = Router();
 
-// In-memory user cache for dev/fallback
+// In-memory user store for DB-less local dev/testing
 const devUsers = new Map<string, any>();
 
 authRouter.post("/telegram", async (req, res) => {
@@ -25,83 +28,80 @@ authRouter.post("/telegram", async (req, res) => {
   let username = user.username || null;
   let isAdmin = false;
   let userReferralCode: string | null = null;
+  let isBanned = false;
 
   if (prisma) {
-    try {
-      let dbUser = await prisma.user.findUnique({
-        where: { telegramId: telegramIdStr },
-      });
+    let dbUser = await prisma.user.findUnique({
+      where: { telegramId: telegramIdStr },
+    });
 
-      if (!dbUser) {
-        // Resolve referrer if valid code passed
-        let referrerId: string | null = null;
-        if (referralCode) {
-          const referrer = await prisma.user.findUnique({
-            where: { referralCode: referralCode.toUpperCase() },
-          });
-          if (referrer) {
-            referrerId = referrer.id;
-          }
+    if (!dbUser) {
+      // Resolve referrer if valid code passed
+      let referrerId: string | null = null;
+      if (referralCode) {
+        const referrer = await prisma.user.findUnique({
+          where: { referralCode: referralCode.toUpperCase() },
+        });
+        if (referrer) {
+          referrerId = referrer.id;
         }
+      }
 
-        // Generate clean unique referral code
-        const genCode = `CQ${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+      const genCode = `CQ${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
 
-        dbUser = await prisma.user.create({
-          data: {
-            telegramId: telegramIdStr,
-            username: user.username || null,
-            firstName: user.first_name || null,
-            lastName: user.last_name || null,
-            photoUrl: user.photo_url || null,
-            referralCode: genCode,
-            referredById: referrerId,
-            wallet: {
-              create: {
-                balance: 1000, // Initial welcome bonus in ETB
-              },
+      dbUser = await prisma.user.create({
+        data: {
+          telegramId: telegramIdStr,
+          username: user.username || null,
+          firstName: user.first_name || null,
+          lastName: user.last_name || null,
+          photoUrl: user.photo_url || null,
+          referralCode: genCode,
+          referredById: referrerId,
+          wallet: {
+            create: {
+              balance: 0,
             },
           },
-        });
-      }
-
-      userId = dbUser.id;
-      username = dbUser.username;
-      isAdmin = dbUser.isAdmin;
-      userReferralCode = dbUser.referralCode;
-    } catch {
-      // In-memory fallback
-      if (!devUsers.has(telegramIdStr)) {
-        devUsers.set(telegramIdStr, {
-          id: `usr_${telegramIdStr}`,
-          telegramId: telegramIdStr,
-          username: user.username || "dev_user",
-          isAdmin: false,
-          referralCode: `CQ${Math.random().toString(36).substring(2, 7).toUpperCase()}`,
-        });
-      }
-      const u = devUsers.get(telegramIdStr);
-      userId = u.id;
-      username = u.username;
-      isAdmin = u.isAdmin;
-      userReferralCode = u.referralCode;
+        },
+      });
     }
+
+    userId = dbUser.id;
+    username = dbUser.username;
+    isAdmin = dbUser.isAdmin;
+    userReferralCode = dbUser.referralCode;
+    isBanned = dbUser.isBanned;
   } else {
-    // In-memory fallback
+    if (config.nodeEnv === "production") {
+      res.status(500).json({ error: "Database unavailable in production" });
+      return;
+    }
+
     if (!devUsers.has(telegramIdStr)) {
+      const devId = `usr_${telegramIdStr}`;
       devUsers.set(telegramIdStr, {
-        id: `usr_${telegramIdStr}`,
+        id: devId,
         telegramId: telegramIdStr,
         username: user.username || "dev_user",
         isAdmin: false,
         referralCode: `CQ${Math.random().toString(36).substring(2, 7).toUpperCase()}`,
       });
+      memoryLedger.seedInitialBalanceIfMissing(devId, 1000);
     }
     const u = devUsers.get(telegramIdStr);
     userId = u.id;
     username = u.username;
     isAdmin = u.isAdmin;
     userReferralCode = u.referralCode;
+    isBanned = isDevUserBanned(userId);
+  }
+
+  if (isBanned) {
+    res.status(403).json({
+      error: "Your account has been banned. Please contact support.",
+    });
+    return;
   }
 
   const token = signUserToken({

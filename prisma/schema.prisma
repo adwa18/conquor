@@ -136,19 +136,26 @@ model Wallet {
 }
 
 model WalletTransaction {
-  id            String            @id @default(uuid())
-  userId        String
-  type          TransactionType
-  amount        Decimal           @db.Decimal(14, 2)
-  balanceBefore Decimal           @db.Decimal(14, 2)
-  balanceAfter  Decimal           @db.Decimal(14, 2)
-  reference     String?
-  status        TransactionStatus @default(COMPLETED)
-  createdAt     DateTime          @default(now())
-  deletedAt     DateTime?
-  user          User              @relation(fields: [userId], references: [id])
+  id                String            @id @default(uuid())
+  userId            String
+  type              TransactionType
+  amount            Decimal           @db.Decimal(14, 2)
+  balanceBefore     Decimal           @db.Decimal(14, 2)
+  balanceAfter      Decimal           @db.Decimal(14, 2)
+  reference         String?
+  status            TransactionStatus @default(COMPLETED)
+  paymentMethod     String?
+  accountOrRef      String?
+  accountHolderName String?
+  reviewedById      String?
+  reviewedAt        DateTime?
+  reviewNote        String?
+  createdAt         DateTime          @default(now())
+  deletedAt         DateTime?
+  user              User              @relation(fields: [userId], references: [id])
 
   @@index([userId, createdAt])
+  @@index([status, type, createdAt])
 }
 
 model Room {

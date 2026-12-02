@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { TurnPhase, MatchState, CalledJokerRule } from "@conquor/shared";
+import crypto from "crypto";
+import { TurnPhase, MatchState, CalledJokerRule, WinType } from "@conquor/shared";
 import { initGame } from "../src/game.js";
 import {
   drawFromDeck,
@@ -10,6 +11,7 @@ import {
   forfeit,
   replaceJoker,
   revertDrawnDiscard,
+  declareWin,
 } from "../src/actions.js";
 import type { GameCard, GameMeld } from "../src/types.js";
 
@@ -184,5 +186,85 @@ describe("Game Actions & State Flow", () => {
     expect(reverted.newState!.turnPhase).toBe(TurnPhase.DRAW);
     expect(reverted.newState!.discardPile[reverted.newState!.discardPile.length - 1]!.id).toBe(discardedCard.id);
     expect(reverted.newState!.players[1]!.unopenedDrawnDiscardCard).toBeNull();
+  });
+
+  it("allows a closed player to win directly (concealed win) without 41-point opening", () => {
+    const game = initGame({
+      matchId: "m-concealed",
+      roomId: "r1",
+      players,
+      stake: 100,
+      seed: "fixed-seed-8",
+    });
+
+    // Build a closed 14-card hand whose 4 melds sum to only 34 pts (< 41 pts) + 1 final discard
+    const card = (code: string, id: string): GameCard => ({
+      id,
+      code,
+      isPrintedJoker: code === "JOKER",
+    });
+    const m1 = [card("2S", "c1"), card("2H", "c2"), card("2D", "c3")]; // 6 pts
+    const m2 = [card("3S", "c4"), card("3H", "c5"), card("3D", "c6")]; // 9 pts
+    const m3 = [card("2C", "c7"), card("3C", "c8"), card("4C", "c9")]; // 9 pts
+    const m4 = [card("AD", "c10"), card("2D", "c11"), card("3D", "c12"), card("4D", "c13")]; // 10 pts
+    const finalDiscard = card("5S", "c14");
+
+    const customState = {
+      ...game,
+      calledJokerCode: null,
+      turnPhase: TurnPhase.ACTION,
+      players: game.players.map((p, idx) =>
+        idx === 0
+          ? {
+              ...p,
+              isOpen: false,
+              hand: [...m1, ...m2, ...m3, ...m4, finalDiscard],
+            }
+          : p
+      ),
+    };
+
+    const winRes = declareWin(customState, "user-1", {
+      finalDiscardId: finalDiscard.id,
+      newMeldsToLay: [
+        m1.map((c) => c.id),
+        m2.map((c) => c.id),
+        m3.map((c) => c.id),
+        m4.map((c) => c.id),
+      ],
+    });
+
+    expect(winRes.success).toBe(true);
+    expect(winRes.newState!.status).toBe(MatchState.FINISHED);
+    expect(winRes.newState!.winnerId).toBe("user-1");
+    expect(winRes.newState!.winType).toBe(WinType.NORMAL);
+  });
+
+  it("commits cryptographic serverSeedHash that matches revealed serverSeed", () => {
+    const game = initGame({
+      matchId: "m-seed",
+      roomId: "r1",
+      players,
+      stake: 100,
+    });
+
+    expect(game.serverSeed).toBeTruthy();
+    expect(game.serverSeedHash).toBeTruthy();
+    expect(game.shuffleProof).toBeTruthy();
+
+    const expectedHash = crypto
+      .createHash("sha256")
+      .update(game.serverSeed)
+      .digest("hex");
+    expect(game.serverSeedHash).toBe(expectedHash);
+
+    // Consecutive games without explicit seed produce distinct seeds
+    const game2 = initGame({
+      matchId: "m-seed-2",
+      roomId: "r1",
+      players,
+      stake: 100,
+    });
+    expect(game2.serverSeed).not.toBe(game.serverSeed);
   });
 });

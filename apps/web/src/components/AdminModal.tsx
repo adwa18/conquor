@@ -1,7 +1,20 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import { X, ShieldAlert, Users, Coins, Activity, Ban, CheckCircle, PlusCircle, MinusCircle, RefreshCw } from "lucide-react";
+import {
+  X,
+  ShieldAlert,
+  Users,
+  Coins,
+  Activity,
+  Ban,
+  CheckCircle,
+  XCircle,
+  PlusCircle,
+  MinusCircle,
+  RefreshCw,
+  Clock,
+} from "lucide-react";
 import { triggerHaptic } from "../lib/telegram";
 
 interface AdminModalProps {
@@ -11,7 +24,8 @@ interface AdminModalProps {
 }
 
 export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, token }) => {
-  const [activeTab, setActiveTab] = useState<"users" | "reserve" | "matches">("users");
+  const [activeTab, setActiveTab] = useState<"approvals" | "users" | "reserve" | "matches">("approvals");
+  const [pendingTxs, setPendingTxs] = useState<any[]>([]);
   const [users, setUsers] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
   const [reserveData, setReserveData] = useState<any>(null);
@@ -31,13 +45,15 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, token }
     setLoading(true);
     try {
       const headers = { Authorization: `Bearer ${token}` };
-      const [uRes, sRes, rRes, mRes] = await Promise.all([
+      const [pRes, uRes, sRes, rRes, mRes] = await Promise.all([
+        fetch(`${apiUrl}/api/admin/transactions/pending?status=PENDING`, { headers }),
         fetch(`${apiUrl}/api/admin/users`, { headers }),
         fetch(`${apiUrl}/api/admin/stats`, { headers }),
         fetch(`${apiUrl}/api/admin/reserve`, { headers }),
         fetch(`${apiUrl}/api/admin/matches`, { headers }),
       ]);
 
+      if (pRes.ok) setPendingTxs((await pRes.json()).transactions || []);
       if (uRes.ok) setUsers((await uRes.json()).users || []);
       if (sRes.ok) setStats(await sRes.json());
       if (rRes.ok) setReserveData(await rRes.json());
@@ -52,6 +68,45 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, token }
   useEffect(() => {
     if (isOpen) fetchAdminData();
   }, [isOpen, token]);
+
+  const handleReviewTx = async (txId: string, decision: "approve" | "reject") => {
+    const reason =
+      decision === "reject" ? window.prompt("Rejection reason (optional):") || "Rejected by Admin" : undefined;
+    triggerHaptic("medium");
+    try {
+      const res = await fetch(`${apiUrl}/api/admin/transactions/${txId}/${decision}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ note: reason, reason }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        alert(err.error || `Failed to ${decision} transaction`);
+        return;
+      }
+      await fetchAdminData();
+    } catch (err: any) {
+      alert(err.message || "Network error");
+    }
+  };
+
+  const handleReconcile = async () => {
+    triggerHaptic("heavy");
+    try {
+      const res = await fetch(`${apiUrl}/api/admin/reconcile`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      alert(`Reconciliation sweep finished: ${data.resolved || 0} resolved, ${data.stillFailing || 0} failing.`);
+      await fetchAdminData();
+    } catch (err: any) {
+      alert(err.message || "Reconciliation failed");
+    }
+  };
 
   const handleToggleBan = async (userId: string) => {
     triggerHaptic("medium");
@@ -140,10 +195,18 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, token }
         </div>
 
         {/* Tab Switcher */}
-        <div className="flex gap-1 bg-black/50 p-1 rounded-xl mb-4 text-xs font-bold">
+        <div className="grid grid-cols-4 gap-1 bg-black/50 p-1 rounded-xl mb-4 text-[11px] font-bold">
+          <button
+            onClick={() => setActiveTab("approvals")}
+            className={`py-1.5 rounded-lg flex items-center justify-center gap-1 transition ${
+              activeTab === "approvals" ? "bg-emerald-600 text-white font-black shadow" : "text-neutral-400 hover:text-white"
+            }`}
+          >
+            <Clock className="w-3.5 h-3.5" /> Queue ({pendingTxs.length})
+          </button>
           <button
             onClick={() => setActiveTab("users")}
-            className={`flex-1 py-1.5 rounded-lg flex items-center justify-center gap-1.5 transition ${
+            className={`py-1.5 rounded-lg flex items-center justify-center gap-1 transition ${
               activeTab === "users" ? "bg-red-600 text-white font-black shadow" : "text-neutral-400 hover:text-white"
             }`}
           >
@@ -151,15 +214,15 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, token }
           </button>
           <button
             onClick={() => setActiveTab("reserve")}
-            className={`flex-1 py-1.5 rounded-lg flex items-center justify-center gap-1.5 transition ${
+            className={`py-1.5 rounded-lg flex items-center justify-center gap-1 transition ${
               activeTab === "reserve" ? "bg-yellow-500 text-black font-black shadow" : "text-neutral-400 hover:text-white"
             }`}
           >
-            <Coins className="w-3.5 h-3.5" /> Reserve & Economy
+            <Coins className="w-3.5 h-3.5" /> Reserve
           </button>
           <button
             onClick={() => setActiveTab("matches")}
-            className={`flex-1 py-1.5 rounded-lg flex items-center justify-center gap-1.5 transition ${
+            className={`py-1.5 rounded-lg flex items-center justify-center gap-1 transition ${
               activeTab === "matches" ? "bg-blue-600 text-white font-black shadow" : "text-neutral-400 hover:text-white"
             }`}
           >
@@ -169,6 +232,65 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, token }
 
         {/* Content Area */}
         <div className="overflow-y-auto space-y-3 text-xs pr-1">
+          {activeTab === "approvals" && (
+            <div className="space-y-2">
+              {pendingTxs.length === 0 ? (
+                <div className="text-center text-neutral-500 py-8">
+                  No pending deposits or withdrawals awaiting review.
+                </div>
+              ) : (
+                pendingTxs.map((tx) => (
+                  <div
+                    key={tx.id}
+                    className="bg-neutral-800/80 border border-neutral-700/60 rounded-xl p-3 space-y-2"
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded font-black ${
+                            tx.type === "DEPOSIT"
+                              ? "bg-green-500/20 text-green-300 border border-green-500/30"
+                              : "bg-amber-500/20 text-amber-300 border border-amber-500/30"
+                          }`}
+                        >
+                          {tx.type}
+                        </span>
+                        <span className="font-bold text-white">
+                          {tx.user?.username || tx.userId}
+                        </span>
+                      </div>
+                      <span className="text-sm font-black text-yellow-400">
+                        {Number(tx.amount).toLocaleString()} ETB
+                      </span>
+                    </div>
+
+                    <div className="text-[11px] text-neutral-300 space-y-0.5">
+                      <div>Method: <strong>{tx.paymentMethod || "N/A"}</strong></div>
+                      <div>Holder: <strong>{tx.accountHolderName || "N/A"}</strong></div>
+                      <div>Ref / Account: <strong>{tx.accountOrRef || tx.reference || "N/A"}</strong></div>
+                      <div className="text-[10px] text-neutral-500">{new Date(tx.createdAt).toLocaleString()}</div>
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        onClick={() => handleReviewTx(tx.id, "approve")}
+                        className="flex-1 bg-green-600 hover:bg-green-500 text-white py-1.5 rounded-lg font-bold flex items-center justify-center gap-1 transition"
+                      >
+                        <CheckCircle className="w-3.5 h-3.5" /> Approve
+                      </button>
+                      <button
+                        onClick={() => handleReviewTx(tx.id, "reject")}
+                        className="flex-1 bg-red-600/80 hover:bg-red-500 text-white py-1.5 rounded-lg font-bold flex items-center justify-center gap-1 transition"
+                      >
+                        <XCircle className="w-3.5 h-3.5" /> Reject
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
           {activeTab === "users" && (
             <div className="space-y-2">
               {users.length === 0 ? (
@@ -239,14 +361,43 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, token }
 
           {activeTab === "reserve" && (
             <div className="space-y-3">
-              {/* Stats Overview */}
+              <div className="bg-neutral-800/80 p-3 rounded-xl border border-neutral-700 flex items-center justify-between">
+                <div>
+                  <div className="text-[10px] text-neutral-400 uppercase font-bold">Reserve Health & Policy</div>
+                  <div className="text-[11px] text-neutral-200 mt-0.5">
+                    Self-Funded 2× Pots • 1× Forfeits Refunded • Unreconciled: <strong>{reserveData?.unreconciledCount ?? 0}</strong>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`text-[10px] px-2 py-0.5 rounded font-black ${
+                      reserveData?.status === "CRITICAL"
+                        ? "bg-red-600 text-white"
+                        : reserveData?.status === "WARNING"
+                        ? "bg-yellow-500 text-black"
+                        : "bg-green-500/20 text-green-300 border border-green-500/30"
+                    }`}
+                  >
+                    {reserveData?.status || "HEALTHY"}
+                  </span>
+                  <button
+                    onClick={handleReconcile}
+                    className="px-2 py-1 rounded bg-neutral-700 hover:bg-neutral-600 text-[10px] font-bold"
+                  >
+                    Reconcile
+                  </button>
+                </div>
+              </div>
+
               <div className="grid grid-cols-2 gap-2">
                 <div className="bg-neutral-800/80 p-3 rounded-xl border border-neutral-700">
                   <div className="text-[10px] text-neutral-400 uppercase font-bold">Platform Reserve Fund</div>
                   <div className="text-lg font-black text-yellow-400 mt-0.5">
                     {reserveData?.reserveBalance ? Number(reserveData.reserveBalance).toLocaleString() : 0} ETB
                   </div>
-                  <div className="text-[10px] text-neutral-400 mt-1">Funds 2× wins & streak bonuses</div>
+                  <div className="text-[10px] text-neutral-400 mt-1">
+                    Threshold: {reserveData?.minHealthyThreshold ?? 2000} ETB
+                  </div>
                 </div>
 
                 <div className="bg-neutral-800/80 p-3 rounded-xl border border-neutral-700">
@@ -258,7 +409,6 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, token }
                 </div>
               </div>
 
-              {/* Transactions Log */}
               <div className="bg-neutral-800/60 rounded-xl p-3 border border-neutral-700/60">
                 <div className="text-[11px] font-bold uppercase text-neutral-400 mb-2">
                   Recent Reserve Transactions

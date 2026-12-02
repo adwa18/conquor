@@ -1,5 +1,5 @@
 import { TransactionType, type StakeAmount } from "@conquor/shared";
-import type { RecordedTransaction, WalletLedgerStore } from "./types.js";
+import type { AtomicTransactionItem, RecordedTransaction, WalletLedgerStore } from "./types.js";
 
 export class WalletService {
   constructor(private readonly store: WalletLedgerStore) {}
@@ -108,5 +108,43 @@ export class WalletService {
       TransactionType.PAYOUT,
       `Match Win Payout: ${matchId}`
     );
+  }
+
+  /**
+   * Execute multiple credits/debits atomically when supported by the backing store,
+   * falling back to sequential execution with compensating rollback if any step fails.
+   */
+  async executeBatch(items: AtomicTransactionItem[]): Promise<RecordedTransaction[]> {
+    if (items.length === 0) return [];
+    if (this.store.executeAtomicBatch) {
+      return this.store.executeAtomicBatch(items);
+    }
+
+    const applied: Array<{ item: AtomicTransactionItem; tx: RecordedTransaction }> = [];
+    try {
+      for (const item of items) {
+        const tx = await this.store.executeAtomicTransaction(
+          item.userId,
+          item.delta,
+          item.type,
+          item.reference
+        );
+        applied.push({ item, tx });
+      }
+      return applied.map((entry) => entry.tx);
+    } catch (err) {
+      for (let i = applied.length - 1; i >= 0; i--) {
+        const { item } = applied[i]!;
+        await this.store
+          .executeAtomicTransaction(
+            item.userId,
+            -item.delta,
+            TransactionType.ADJUSTMENT,
+            `Rollback: ${item.reference || item.type}`
+          )
+          .catch(() => {});
+      }
+      throw err;
+    }
   }
 }

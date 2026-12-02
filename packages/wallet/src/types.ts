@@ -20,6 +20,13 @@ export interface RecordedTransaction {
   createdAt: Date;
 }
 
+export interface AtomicTransactionItem {
+  userId: string;
+  delta: number; // positive for credit, negative for debit
+  type: TransactionType;
+  reference?: string | null;
+}
+
 export interface WalletLedgerStore {
   getBalance(userId: string): Promise<number>;
   executeAtomicTransaction(
@@ -28,6 +35,11 @@ export interface WalletLedgerStore {
     type: TransactionType,
     reference?: string | null
   ): Promise<RecordedTransaction>;
+  /**
+   * Executes multiple ledger mutations inside one all-or-nothing atomic transaction.
+   * Identical (userId, type, reference) rows that are already COMPLETED are idempotent no-ops.
+   */
+  executeAtomicBatch?(items: AtomicTransactionItem[]): Promise<RecordedTransaction[]>;
 }
 
 export interface MatchSettlementInput {
@@ -48,4 +60,5 @@ export interface MatchSettlementSummary {
   multiplier: number;
   reserveContribution: number;
   winnerUserId: string;
+  refundedUserIds: string[];
 }

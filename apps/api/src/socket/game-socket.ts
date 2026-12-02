@@ -29,6 +29,12 @@ import {
 import { WalletService, SettlementService } from "@conquor/wallet";
 import { defaultLedgerStore } from "../prisma-ledger.js";
 import { matchPersistence } from "../services/match-persistence.js";
+import { settlementReconciliation } from "../services/reconciliation.js";
+import {
+  isUserBanned,
+  registerUserSocket,
+  unregisterUserSocket,
+} from "../auth/ban-check.js";
 import { getPrisma } from "../db.js";
 
 const walletService = new WalletService(defaultLedgerStore);
@@ -53,12 +59,21 @@ const game1JokerResolvers = new Map<string, () => void>();
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function setupGameSocket(io: Server): void {
-  // ── Authentication middleware ──────────────────────────────────────────────
-  io.use((socket: Socket, next) => {
+  // ── Authentication & ban check middleware ───────────────────────────────────
+  io.use(async (socket: Socket, next) => {
     const token = socket.handshake.auth.token || socket.handshake.query.token;
     if (!token) return next(new Error("Authentication token required"));
     const user = verifyUserToken(token as string);
     if (!user) return next(new Error("Invalid authorization token"));
+
+    try {
+      if (await isUserBanned(user.userId)) {
+        return next(new Error("Your account has been banned"));
+      }
+    } catch {
+      return next(new Error("Unable to verify account status"));
+    }
+
     (socket as any).user = user;
     next();
   });
@@ -66,6 +81,7 @@ export function setupGameSocket(io: Server): void {
   io.on("connection", (socket: Socket) => {
     const user: AuthJwtPayload = (socket as any).user;
     let currentRoomId: string | null = null;
+    registerUserSocket(user.userId, socket);
 
     // Clear any pending disconnect timer for this user
     if (disconnectTimers.has(user.userId)) {
@@ -75,6 +91,17 @@ export function setupGameSocket(io: Server): void {
 
     // ── join_room ────────────────────────────────────────────────────────────
     socket.on("join_room", async (data: { roomId: string }) => {
+      try {
+        if (await isUserBanned(user.userId)) {
+          socket.emit("error_message", { message: "Your account has been banned." });
+          socket.disconnect(true);
+          return;
+        }
+      } catch {
+        socket.emit("error_message", { message: "Unable to verify account status." });
+        return;
+      }
+
       const { roomId } = data;
       const targetRoom = roomManager.getRoom(roomId);
       if (!targetRoom) {
@@ -468,6 +495,7 @@ export function setupGameSocket(io: Server): void {
 
     // ── disconnect ───────────────────────────────────────────────────────────
     socket.on("disconnect", () => {
+      unregisterUserSocket(user.userId, socket);
       if (!currentRoomId) return;
       const room = roomManager.getRoom(currentRoomId);
       if (!room) return;
@@ -744,34 +772,26 @@ async function finishMatch(io: Server, room: GameRoom): Promise<void> {
   // Apply streak multiplier retroactively if it's a 3rd-win streak
   const effectiveMultiplier = isStreakWin ? 2 : game.multiplier;
 
-  // ── Settle ────────────────────────────────────────────────────────────────
-  const settlement = await settlementService.settleMatch({
-    matchId: game.matchId,
-    stake: game.stake,
-    playerCount: game.playerCount,
-    winnerUserId,
-    winType: game.winType!,
-    multiplier: effectiveMultiplier,
-    participantUserIds: game.players.map((p) => p.userId),
-  });
-
-  // Refund winner's 1x advance reserve deposit
-  await walletService
-    .refundStake(winnerUserId, game.stake, game.matchId)
-    .catch((err) => console.error("[WalletRefundError]", { userId: winnerUserId, matchId: game.matchId, err }));
-
-  // Handle advance reserve deposit for remaining players:
-  // - If 1x win: non-forfeited active losers are refunded their 1x advance deposit (they only lose 1x bet).
-  // - If 2x win: advance deposit is consumed (losers lose 2x bet, self-funding the 2x payout).
-  // - Forfeited players: advance deposit is NEVER refunded (they lose 2x, preventing rage-quit / streak-dodge abuse).
-  if (effectiveMultiplier === 1) {
-    for (const p of game.players) {
-      if (p.userId !== winnerUserId && p.status !== PlayerStatus.FORFEITED) {
-        await walletService
-          .refundStake(p.userId, game.stake, game.matchId)
-          .catch((err) => console.error("[WalletRefundError]", { userId: p.userId, matchId: game.matchId, err }));
-      }
+  // ── Atomic Settlement & Reconciliation ───────────────────────────────────
+  // Executes winner payout + winner 1x reserve refund + (on 1x wins) ALL losers' 1x refunds
+  // (including forfeited players, who only lose 1x in 1x wins; on 2x wins all 2x goes to winner).
+  const settleOutcome = await settlementReconciliation.settleWithReconciliation(
+    settlementService,
+    {
+      matchId: game.matchId,
+      stake: game.stake,
+      playerCount: game.playerCount,
+      winnerUserId,
+      winType: game.winType!,
+      multiplier: effectiveMultiplier,
+      participantUserIds: game.players.map((p) => p.userId),
     }
+  );
+  const settlement = settleOutcome.summary;
+  if (!settleOutcome.reconciledImmediately) {
+    io.to(room.id).emit("error_message", {
+      message: "Settlement queued for automatic reconciliation retry. Balances will update shortly.",
+    });
   }
 
   room.status = RoomState.RESULTS;

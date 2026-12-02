@@ -1,6 +1,7 @@
 import jwt from "jsonwebtoken";
 import type { Request, Response, NextFunction } from "express";
 import { config } from "../config.js";
+import { isUserBanned } from "../auth/ban-check.js";
 
 export interface AuthJwtPayload {
   userId: string;
@@ -25,7 +26,11 @@ export interface AuthenticatedRequest extends Request {
   user?: AuthJwtPayload;
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+export async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     res.status(401).json({ error: "Missing or malformed Authorization header" });
@@ -39,12 +44,26 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
     return;
   }
 
+  try {
+    if (await isUserBanned(payload.userId)) {
+      res.status(403).json({ error: "Your account has been banned. Please contact support." });
+      return;
+    }
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to verify account status" });
+    return;
+  }
+
   req.user = payload;
   next();
 }
 
-export function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  requireAuth(req, res, () => {
+export function requireAdmin(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  void requireAuth(req, res, () => {
     if (!req.user?.isAdmin) {
       res.status(403).json({ error: "Admin access required" });
       return;
