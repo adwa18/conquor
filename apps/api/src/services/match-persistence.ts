@@ -24,7 +24,7 @@ export class MatchPersistenceService {
 
     try {
       // 1. Ensure Room exists
-      await (prisma as any).room.upsert({
+      await prisma.room.upsert({
         where: { id: room.id },
         update: {
           status: RoomState.PLAYING,
@@ -41,7 +41,7 @@ export class MatchPersistenceService {
 
       // 2. Ensure each User exists in DB (for guest/dev testing)
       for (const p of room.players) {
-        await (prisma as any).user.upsert({
+        await prisma.user.upsert({
           where: { id: p.userId },
           update: { username: p.username || undefined },
           create: {
@@ -53,7 +53,7 @@ export class MatchPersistenceService {
       }
 
       // 3. Create Match record with provable shuffle seeds
-      await (prisma as any).match.upsert({
+      await prisma.match.upsert({
         where: { id: state.matchId },
         update: {},
         create: {
@@ -76,7 +76,7 @@ export class MatchPersistenceService {
 
       // 4. Create MatchPlayer records
       for (const p of state.players) {
-        await (prisma as any).matchPlayer.upsert({
+        await prisma.matchPlayer.upsert({
           where: {
             matchId_userId: { matchId: state.matchId, userId: p.userId },
           },
@@ -114,7 +114,7 @@ export class MatchPersistenceService {
     if (!prisma) return;
 
     try {
-      await (prisma as any).move.create({
+      await prisma.move.create({
         data: {
           matchId,
           userId,
@@ -151,7 +151,7 @@ export class MatchPersistenceService {
 
     try {
       // 1. Update Match record
-      await (prisma as any).match.update({
+      await prisma.match.update({
         where: { id: state.matchId },
         data: {
           status: MatchState.FINISHED,
@@ -163,7 +163,7 @@ export class MatchPersistenceService {
       });
 
       // 2. Persist Settlement record
-      await (prisma as any).settlement.upsert({
+      await prisma.settlement.upsert({
         where: { matchId: state.matchId },
         update: {},
         create: {
@@ -177,7 +177,7 @@ export class MatchPersistenceService {
       });
 
       // 3. Persist WinValidation record
-      await (prisma as any).winValidation.upsert({
+      await prisma.winValidation.upsert({
         where: { matchId: state.matchId },
         update: {},
         create: {
@@ -198,7 +198,7 @@ export class MatchPersistenceService {
       });
 
       // 4. Persist MatchSnapshot
-      await (prisma as any).matchSnapshot.upsert({
+      await prisma.matchSnapshot.upsert({
         where: { matchId: state.matchId },
         update: { state: state as any },
         create: {
@@ -208,7 +208,7 @@ export class MatchPersistenceService {
       });
 
       // 5. Persist Replay record
-      await (prisma as any).replay.upsert({
+      await prisma.replay.upsert({
         where: { matchId: state.matchId },
         update: {},
         create: {
@@ -221,13 +221,13 @@ export class MatchPersistenceService {
             winnerId: winnerUserId,
             winType,
             multiplier,
-            melds: state.melds,
+            melds: JSON.parse(JSON.stringify(state.melds)),
           },
         },
       });
 
       // 6. Update RoomStreak in DB
-      await (prisma as any).roomStreak.upsert({
+      await prisma.roomStreak.upsert({
         where: { roomId: room.id },
         update: {
           holderUserId: room.streak.holderUserId,
@@ -243,7 +243,7 @@ export class MatchPersistenceService {
       // 7. Persist Reserve Transactions
       // a) Stake reserve contribution (if any)
       if (settlement.reserveContribution > 0) {
-        await (prisma as any).reserveTransaction.create({
+        await prisma.reserveTransaction.create({
           data: {
             matchId: state.matchId,
             amount: settlement.reserveContribution,
@@ -255,7 +255,7 @@ export class MatchPersistenceService {
       // b) 50% of house commission allocated to platform reserve fund
       const commissionAllocation = Math.round(settlement.houseCut * 0.5 * 100) / 100;
       if (commissionAllocation > 0) {
-        await (prisma as any).reserveTransaction.create({
+        await prisma.reserveTransaction.create({
           data: {
             matchId: state.matchId,
             amount: commissionAllocation,
@@ -267,6 +267,59 @@ export class MatchPersistenceService {
       console.warn(`[Persistence] Could not record match end for ${state.matchId}:`, err.message);
     }
   }
+
+  /** Persist the full live state so an in-progress match survives a server restart. */
+  async saveSnapshot(room: GameRoom): Promise<void> {
+    const prisma = getPrisma();
+    const game = room.activeGame;
+    if (!prisma || !game || game.status !== MatchState.IN_PROGRESS) return;
+    const meta: RoomSnapshotMeta = {
+      roomId: room.id,
+      stake: room.stake,
+      visibility: room.visibility,
+      previousWinnerUserId: room.previousWinnerUserId,
+      nextCalledJokerRule: room.nextCalledJokerRule,
+      streak: room.streak,
+      players: room.players.map((p) => ({ userId: p.userId, username: p.username })),
+    };
+    const state = JSON.parse(JSON.stringify({ meta, game }));
+    await prisma.matchSnapshot.upsert({
+      where: { matchId: game.matchId },
+      update: { state },
+      create: { matchId: game.matchId, state },
+    });
+  }
+
+  /** Snapshots of matches that were IN_PROGRESS when the server stopped. */
+  async loadActiveSnapshots(): Promise<ActiveMatchSnapshot[]> {
+    const prisma = getPrisma();
+    if (!prisma) return [];
+    const rows = await prisma.match.findMany({
+      where: { status: MatchState.IN_PROGRESS },
+      include: { snapshot: true },
+    });
+    const out: ActiveMatchSnapshot[] = [];
+    for (const r of rows) {
+      const st = r.snapshot?.state as unknown as ActiveMatchSnapshot | undefined;
+      if (st?.meta && st?.game) out.push(st);
+    }
+    return out;
+  }
+}
+
+export interface RoomSnapshotMeta {
+  roomId: string;
+  stake: number;
+  visibility: string;
+  previousWinnerUserId: string | null;
+  nextCalledJokerRule: string;
+  streak: { holderUserId: string | null; consecutiveWins: number };
+  players: { userId: string; username: string | null }[];
+}
+
+export interface ActiveMatchSnapshot {
+  meta: RoomSnapshotMeta;
+  game: GameState;
 }
 
 export const matchPersistence = new MatchPersistenceService();

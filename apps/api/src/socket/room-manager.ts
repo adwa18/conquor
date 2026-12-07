@@ -34,6 +34,8 @@ export interface GameRoom {
   nextCalledJokerRule: CalledJokerRule;
   /** Streak tracking for Rules 32-33. */
   streak: StreakData;
+  /** Player currently allowed to pick the Called Joker rule (Game 1 Seat 0 or post-match chooser). */
+  jokerChooserUserId: string | null;
 }
 
 export class RoomManager {
@@ -59,8 +61,42 @@ export class RoomManager {
       previousWinnerUserId: null,
       nextCalledJokerRule: CalledJokerRule.SAME,
       streak: { holderUserId: null, consecutiveWins: 0 },
+      jokerChooserUserId: null,
     };
     this.rooms.set(id, room);
+    return room;
+  }
+
+  /** Rebuild an in-progress room from a persisted snapshot (players start disconnected). */
+  restoreRoom(
+    meta: {
+      roomId: string;
+      stake: number;
+      visibility: string;
+      previousWinnerUserId: string | null;
+      nextCalledJokerRule: string;
+      streak: StreakData;
+      players: { userId: string; username: string | null }[];
+    },
+    game: GameState
+  ): GameRoom {
+    const room: GameRoom = {
+      id: meta.roomId,
+      stake: meta.stake as StakeAmount,
+      visibility: meta.visibility as RoomVisibility,
+      status: RoomState.PLAYING,
+      maxPlayers: 4,
+      players: meta.players.map((p) => ({ userId: p.userId, username: p.username, socketId: "", isReady: true })),
+      spectators: [],
+      createdAt: Date.now(),
+      countdownEndsAt: null,
+      activeGame: game,
+      previousWinnerUserId: meta.previousWinnerUserId,
+      nextCalledJokerRule: meta.nextCalledJokerRule as CalledJokerRule,
+      streak: meta.streak,
+      jokerChooserUserId: null,
+    };
+    this.rooms.set(room.id, room);
     return room;
   }
 
@@ -140,7 +176,11 @@ export class RoomManager {
     const room = this.rooms.get(roomId);
     if (!room) return;
 
-    if (room.status === RoomState.WAITING || room.status === RoomState.COUNTDOWN) {
+    if (
+      room.status === RoomState.WAITING ||
+      room.status === RoomState.COUNTDOWN ||
+      room.status === RoomState.LOCKED
+    ) {
       room.players = room.players.filter((p) => p.userId !== userId);
       if (room.players.length < 2) {
         room.status = RoomState.WAITING;

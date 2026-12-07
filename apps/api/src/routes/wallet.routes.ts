@@ -1,3 +1,4 @@
+import { isOnboarded } from "../services/onboarding.js";
 import { Router } from "express";
 import { requireAuth, type AuthenticatedRequest } from "../auth/jwt.js";
 import { defaultLedgerStore, memoryLedger } from "../prisma-ledger.js";
@@ -59,6 +60,10 @@ walletRouter.get("/transactions", requireAuth, async (req: AuthenticatedRequest,
  * Enforces min 300 ETB, max 3,000 ETB daily cap, max 1 request/day.
  */
 walletRouter.post("/withdraw", requireAuth, async (req: AuthenticatedRequest, res) => {
+  if (!(await isOnboarded(req.user!.userId))) {
+    res.status(403).json({ error: "Please confirm your age (21+) and accept the Terms first.", code: "ONBOARDING_REQUIRED" });
+    return;
+  }
   const userId = req.user!.userId;
   const { amount, paymentMethod, accountOrPhone, phoneOrAccount, recipientName } = req.body;
 
@@ -87,6 +92,10 @@ walletRouter.post("/withdraw", requireAuth, async (req: AuthenticatedRequest, re
  * Enforces min 100 ETB; collects paymentMethod (Bank/Telebirr), senderName, amount, referenceNo.
  */
 walletRouter.post("/deposit", requireAuth, async (req: AuthenticatedRequest, res) => {
+  if (!(await isOnboarded(req.user!.userId))) {
+    res.status(403).json({ error: "Please confirm your age (21+) and accept the Terms first.", code: "ONBOARDING_REQUIRED" });
+    return;
+  }
   const userId = req.user!.userId;
   const { amount, paymentMethod, senderName, referenceNo, reference } = req.body;
 

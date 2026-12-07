@@ -1,3 +1,4 @@
+import { assertWithdrawalNotHeld } from "./fraud-monitor.js";
 import { TransactionStatus, TransactionType } from "@conquor/shared";
 import type { PrismaClient } from "@prisma/client";
 import type { Request } from "express";
@@ -188,6 +189,7 @@ export async function submitDepositRequest(input: DepositRequestInput) {
  * Enforces min 300 ETB, max 3,000 ETB/day, max 1 request/day, and immediately holds funds.
  */
 export async function submitWithdrawalRequest(input: WithdrawalRequestInput) {
+  await assertWithdrawalNotHeld(input.userId);
   const amount = validateAmount(input.amount, MIN_WITHDRAWAL_ETB, "withdrawal");
   if (amount > MAX_DAILY_WITHDRAWAL_ETB) {
     throw new Error(`Maximum daily withdrawal limit is ${MAX_DAILY_WITHDRAWAL_ETB} ETB`);

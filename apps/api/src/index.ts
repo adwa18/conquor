@@ -8,7 +8,9 @@ import { authRouter } from "./routes/auth.routes.js";
 import { walletRouter } from "./routes/wallet.routes.js";
 import { adminRouter } from "./routes/admin.routes.js";
 import { roomsRouter } from "./routes/rooms.routes.js";
-import { setupGameSocket } from "./socket/game-socket.js";
+import { playerRouter } from "./routes/player.routes.js";
+import { rateLimit } from "./middleware/rate-limit.js";
+import { setupGameSocket, recoverActiveMatches } from "./socket/game-socket.js";
 import { WalletService } from "@conquor/wallet";
 import { defaultLedgerStore } from "./prisma-ledger.js";
 import { settlementReconciliation } from "./services/reconciliation.js";
@@ -24,7 +26,9 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json());
+app.set("trust proxy", 1);
+app.use(express.json({ limit: "100kb" }));
+app.use("/api", rateLimit("api", 300));
 
 // Health check endpoint
 app.get("/health", (_req, res) => {
@@ -38,9 +42,10 @@ app.get("/health", (_req, res) => {
 });
 
 // REST Routes
-app.use("/api/auth", authRouter);
-app.use("/api/wallet", walletRouter);
-app.use("/api/admin", adminRouter);
+app.use("/api/auth", rateLimit("auth", 15), authRouter);
+app.use("/api/wallet", rateLimit("wallet", 30), walletRouter);
+app.use("/api/admin", rateLimit("admin", 120), adminRouter);
+app.use("/api/player", playerRouter);
 app.use("/api/rooms", roomsRouter);
 
 // Socket.IO Server
@@ -52,6 +57,7 @@ const io = new Server(server, {
 });
 
 setupGameSocket(io);
+recoverActiveMatches(io).catch((err) => console.error("[Recovery] failed", err));
 settlementReconciliation.startBackgroundWorker(new WalletService(defaultLedgerStore));
 
 server.listen(config.port, () => {

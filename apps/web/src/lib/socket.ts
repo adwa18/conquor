@@ -11,6 +11,9 @@ export function getSocket(token?: string): Socket {
       auth: { token },
       transports: ["websocket", "polling"],
     });
+    socketInstance.on("error_message", (e: { code?: string }) => {
+      if (e?.code === "ONBOARDING_REQUIRED" && typeof window !== "undefined") window.location.href = "/onboarding";
+    });
   } else if (token) {
     socketInstance.auth = { token };
   }

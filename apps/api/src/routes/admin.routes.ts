@@ -349,3 +349,88 @@ adminRouter.get("/audit-logs", requireAdmin, async (_req, res) => {
     res.status(500).json({ error: err.message || "Failed to fetch audit logs" });
   }
 });
+
+/** Recent fraud signals (newest first) with the user's current score. */
+adminRouter.get("/fraud/events", requireAdmin, async (_req: AuthenticatedRequest, res) => {
+  const prisma = getPrisma();
+  if (!prisma) return res.json({ events: [] });
+  const events = await prisma.fraudEvent.findMany({
+    orderBy: { createdAt: "desc" },
+    take: 100,
+    include: { user: { select: { id: true, username: true, firstName: true, fraudScore: true, isBanned: true } } },
+  });
+  res.json({ events });
+});
+
+/** Clear a user's fraud score after manual review (lifts any withdrawal hold). */
+adminRouter.post("/fraud/:userId/clear", requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const prisma = getPrisma();
+  if (!prisma) return res.status(503).json({ error: "Database unavailable" });
+  const userId = req.params.userId!;
+  await prisma.user.update({ where: { id: userId }, data: { fraudScore: 0 } });
+  await writeAuditLog({
+    userId: req.user!.userId,
+    action: "ADMIN_FRAUD_CLEAR",
+    details: { targetUserId: userId, note: req.body?.note ?? null },
+    req,
+  });
+  res.json({ success: true });
+});
+
+/** Support tickets for review (default: OPEN). */
+adminRouter.get("/support/tickets", requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const prisma = getPrisma();
+  if (!prisma) return res.json({ tickets: [] });
+  const status = typeof req.query.status === "string" ? req.query.status : "OPEN";
+  const tickets = await prisma.supportTicket.findMany({
+    where: { status },
+    orderBy: { createdAt: "asc" },
+    take: 100,
+    include: { user: { select: { id: true, username: true, firstName: true } } },
+  });
+  res.json({ tickets });
+});
+
+/** Reply to a ticket: the answer is delivered as a player notification. */
+adminRouter.post("/support/tickets/:id/reply", requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const prisma = getPrisma();
+  if (!prisma) return res.status(503).json({ error: "Database unavailable" });
+  const message = String(req.body?.message ?? "").trim().slice(0, 1000);
+  if (message.length < 3) return res.status(400).json({ error: "Reply must be at least 3 characters." });
+  const ticket = await prisma.supportTicket.findUnique({ where: { id: req.params.id! } });
+  if (!ticket) return res.status(404).json({ error: "Ticket not found" });
+
+  await createUserNotification({
+    userId: ticket.userId,
+    type: "SUPPORT_REPLY",
+    title: `Re: ${ticket.subject}`,
+    body: message,
+    payload: { ticketId: ticket.id },
+  });
+  await prisma.supportTicket.update({ where: { id: ticket.id }, data: { status: req.body?.close ? "CLOSED" : "ANSWERED" } });
+  await writeAuditLog({
+    userId: req.user!.userId,
+    action: "ADMIN_SUPPORT_REPLY",
+    details: { ticketId: ticket.id, targetUserId: ticket.userId, closed: !!req.body?.close },
+    req,
+  });
+  res.json({ success: true });
+});
+
+/** Send an announcement notification to every non-banned user. */
+adminRouter.post("/broadcast", requireAdmin, async (req: AuthenticatedRequest, res) => {
+  const prisma = getPrisma();
+  if (!prisma) return res.status(503).json({ error: "Database unavailable" });
+  const title = String(req.body?.title ?? "").trim().slice(0, 100);
+  const body = String(req.body?.body ?? "").trim().slice(0, 500);
+  if (title.length < 3 || body.length < 3) return res.status(400).json({ error: "Title and message are required." });
+
+  const users = await prisma.user.findMany({ where: { isBanned: false, deletedAt: null }, select: { id: true } });
+  for (let i = 0; i < users.length; i += 1000) {
+    await prisma.notification.createMany({
+      data: users.slice(i, i + 1000).map((u) => ({ userId: u.id, type: "BROADCAST", title, body })),
+    });
+  }
+  await writeAuditLog({ userId: req.user!.userId, action: "ADMIN_BROADCAST", details: { title, recipients: users.length }, req });
+  res.json({ success: true, recipients: users.length });
+});

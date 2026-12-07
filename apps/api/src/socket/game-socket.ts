@@ -1,4 +1,7 @@
 import type { Server, Socket } from "socket.io";
+import { isOnboarded } from "../services/onboarding.js";
+import { fraudMonitor } from "../services/fraud-monitor.js";
+import { applySocketRateLimit } from "../middleware/rate-limit.js";
 import { verifyUserToken, type AuthJwtPayload } from "../auth/jwt.js";
 import { roomManager, type GameRoom } from "./room-manager.js";
 import {
@@ -55,6 +58,13 @@ const rule17Timers = new Map<string, NodeJS.Timeout>();
 const jokerChoiceTimers = new Map<string, NodeJS.Timeout>();
 /** Pending Game 1 Seat-0 called-joker callback. roomId -> resolve callback */
 const game1JokerResolvers = new Map<string, () => void>();
+const jokerPollers = new Map<string, NodeJS.Timeout>();
+
+function clearJokerPoll(roomId: string): void {
+  const t = jokerPollers.get(roomId);
+  if (t) clearInterval(t);
+  jokerPollers.delete(roomId);
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -79,6 +89,7 @@ export function setupGameSocket(io: Server): void {
   });
 
   io.on("connection", (socket: Socket) => {
+    applySocketRateLimit(socket);
     const user: AuthJwtPayload = (socket as any).user;
     let currentRoomId: string | null = null;
     registerUserSocket(user.userId, socket);
@@ -102,6 +113,14 @@ export function setupGameSocket(io: Server): void {
         return;
       }
 
+      if (!(await isOnboarded(user.userId))) {
+        socket.emit("error_message", {
+          message: "Please confirm your age (21+) and accept the Terms before playing.",
+          code: "ONBOARDING_REQUIRED",
+        });
+        return;
+      }
+
       const { roomId } = data;
       const targetRoom = roomManager.getRoom(roomId);
       if (!targetRoom) {
@@ -111,7 +130,8 @@ export function setupGameSocket(io: Server): void {
 
       // Rule: Player wallet must have >= 2x stake to join (advance reserve protection)
       const balance = await walletService.getBalance(user.userId).catch(() => 0);
-      if (balance < targetRoom.stake * 2) {
+      const alreadySeated = targetRoom.players.some((p) => p.userId === user.userId);
+      if (!alreadySeated && balance < targetRoom.stake * 2) {
         socket.emit("error_message", {
           message: `Insufficient balance: You need at least 2x the stake (${targetRoom.stake * 2} ETB) in your wallet to join this room.`,
         });
@@ -282,7 +302,11 @@ export function setupGameSocket(io: Server): void {
       const room = roomManager.getRoom(currentRoomId);
       if (!room) return;
 
-      if (room.status === RoomState.WAITING || room.status === RoomState.COUNTDOWN) {
+      if (
+        room.status === RoomState.WAITING ||
+        room.status === RoomState.COUNTDOWN ||
+        room.status === RoomState.LOCKED
+      ) {
         const prevCount = room.players.length;
         roomManager.leaveRoom(currentRoomId, user.userId);
         if (room.players.length !== prevCount) roomManager.resetStreak(currentRoomId);
@@ -328,15 +352,17 @@ export function setupGameSocket(io: Server): void {
       const room = roomManager.getRoom(currentRoomId);
       if (!room) return;
 
-      const isAuthorized = room.previousWinnerUserId
-        ? room.previousWinnerUserId === user.userId
-        : room.players[0]?.userId === user.userId;
+      const chooserId =
+        room.jokerChooserUserId ?? room.previousWinnerUserId ?? room.players[0]?.userId;
+      const isAuthorized = chooserId === user.userId;
       if (!isAuthorized) return;
 
       if (jokerChoiceTimers.has(currentRoomId)) {
         clearTimeout(jokerChoiceTimers.get(currentRoomId)!);
         jokerChoiceTimers.delete(currentRoomId);
       }
+      clearJokerPoll(currentRoomId);
+      room.jokerChooserUserId = null;
 
       const rule = Object.values(CalledJokerRule).includes(data.rule)
         ? data.rule
@@ -478,6 +504,7 @@ export function setupGameSocket(io: Server): void {
         return;
       }
 
+      fraudMonitor.recordMove(user.userId, room.id, actionType);
       room.activeGame = res.newState!;
       sendGameState(io, room);
 
@@ -506,7 +533,11 @@ export function setupGameSocket(io: Server): void {
         return;
       }
 
-      if (room.status === RoomState.WAITING || room.status === RoomState.COUNTDOWN) {
+      if (
+        room.status === RoomState.WAITING ||
+        room.status === RoomState.COUNTDOWN ||
+        room.status === RoomState.LOCKED
+      ) {
         const prevCount = room.players.length;
         roomManager.leaveRoom(currentRoomId, user.userId);
         // Reset streak if roster changed
@@ -552,10 +583,62 @@ export function setupGameSocket(io: Server): void {
  * Locks 2x stake (1x pot stake + 1x advance reserve deposit) to prevent forfeit/leave exploits.
  */
 async function startMatchForRoom(io: Server, room: GameRoom): Promise<void> {
-  // Clear countdown timer
+  // Guard against double-starts (countdown expiry + host shortcut) and lock the room
+  if (room.status === RoomState.LOCKED || room.status === RoomState.PLAYING) return;
   if (countdownTimers.has(room.id)) {
     clearTimeout(countdownTimers.get(room.id)!);
     countdownTimers.delete(room.id);
+  }
+  room.status = RoomState.LOCKED;
+  room.countdownEndsAt = null;
+
+  // Game 1: Seat 0 chooses the Called Joker rule BEFORE any funds are locked.
+  // Defaults to SAME on timeout, or immediately if Seat 0 leaves / roster drops below 2.
+  if (!room.previousWinnerUserId && room.players[0]) {
+    const seat0 = room.players[0];
+    const seat0Id = seat0.userId;
+    room.jokerChooserUserId = seat0Id;
+    await new Promise<void>((resolve) => {
+      game1JokerResolvers.set(room.id, resolve);
+      io.to(seat0.socketId).emit("choose_called_joker_prompt", {
+        message: "Game 1: Choose Called Joker rule (15s or defaults to SAME).",
+        options: Object.values(CalledJokerRule),
+      });
+      const finish = () => {
+        const t = jokerChoiceTimers.get(room.id);
+        if (t) clearTimeout(t);
+        jokerChoiceTimers.delete(room.id);
+        clearJokerPoll(room.id);
+        if (game1JokerResolvers.has(room.id)) {
+          game1JokerResolvers.delete(room.id);
+          room.nextCalledJokerRule = CalledJokerRule.SAME;
+          io.to(room.id).emit("called_joker_chosen", { rule: CalledJokerRule.SAME });
+        }
+        resolve();
+      };
+      jokerChoiceTimers.set(room.id, setTimeout(finish, 15000));
+      jokerPollers.set(
+        room.id,
+        setInterval(() => {
+          const seat0Gone = !room.players.some((p) => p.userId === seat0Id);
+          if (seat0Gone || room.players.length < 2) finish();
+        }, 1000)
+      );
+    });
+    clearJokerPoll(room.id);
+    room.jokerChooserUserId = null;
+  }
+
+  // Re-validate roster after the prompt window (no funds are locked yet, so no refund needed)
+  if (room.players.length < 2) {
+    room.status = RoomState.WAITING;
+    io.to(room.id).emit("error_message", { message: "Not enough players remain. Match cancelled." });
+    io.to(room.id).emit("room_updated", {
+      roomId: room.id,
+      status: room.status,
+      players: room.players.map((p) => ({ userId: p.userId, username: p.username })),
+    });
+    return;
   }
 
   const lockedFor: string[] = [];
@@ -596,29 +679,6 @@ async function startMatchForRoom(io: Server, room: GameRoom): Promise<void> {
     }
   }
 
-  // 1b. Game 1: Seat 0 chooses the Called Joker rule (15s prompt; defaults to SAME on timeout)
-  if (!room.previousWinnerUserId && room.players[0]) {
-    const seat0 = room.players[0];
-    await new Promise<void>((resolve) => {
-      game1JokerResolvers.set(room.id, resolve);
-      io.to(seat0.socketId).emit("choose_called_joker_prompt", {
-        message: "Game 1: Choose Called Joker rule (15s or defaults to SAME).",
-        options: Object.values(CalledJokerRule),
-      });
-
-      const timer = setTimeout(() => {
-        jokerChoiceTimers.delete(room.id);
-        if (game1JokerResolvers.has(room.id)) {
-          game1JokerResolvers.delete(room.id);
-          room.nextCalledJokerRule = CalledJokerRule.SAME;
-          io.to(room.id).emit("called_joker_chosen", { rule: CalledJokerRule.SAME });
-          resolve();
-        }
-      }, 15000);
-      jokerChoiceTimers.set(room.id, timer);
-    });
-  }
-
   // 2. Start game
   const game = roomManager.startGame(room.id);
   sendGameState(io, room);
@@ -651,6 +711,7 @@ function resetTurnTimer(io: Server, room: GameRoom): void {
 }
 
 function startDrawPhaseTimer(io: Server, room: GameRoom, userId: string): void {
+  fraudMonitor.markPhaseStart(room.id);
   const endsAt = Date.now() + 15000;
   io.to(room.id).emit("turn_timer", { phase: "DRAW", userId, durationSeconds: 15, endsAt: new Date(endsAt).toISOString() });
 
@@ -672,6 +733,7 @@ function startDrawPhaseTimer(io: Server, room: GameRoom, userId: string): void {
 }
 
 function startActionPhaseTimer(io: Server, room: GameRoom, userId: string): void {
+  fraudMonitor.markPhaseStart(room.id);
   const endsAt = Date.now() + 15000;
   io.to(room.id).emit("turn_timer", { phase: "ACTION", userId, durationSeconds: 15, endsAt: new Date(endsAt).toISOString() });
 
@@ -880,21 +942,58 @@ async function finishMatch(io: Server, room: GameRoom): Promise<void> {
     }
   }
 
-  // ── Called-Joker choice phase (15s) ───────────────────────────────────────
-  const winnerConn = room.players.find((p) => p.userId === winnerUserId);
-  if (winnerConn) {
-    io.to(winnerConn.socketId).emit("choose_called_joker_prompt", {
-      message: "Choose Called Joker rule for the next match (15s or defaults to SAME).",
-      options: Object.values(CalledJokerRule),
-    });
+  void fraudMonitor.assessMatch({
+    playerIds: room.activeGame!.players.map((p) => p.userId),
+    winnerUserId,
+    forfeitedUserIds: room.activeGame!.players.filter((p) => p.status === PlayerStatus.FORFEITED).map((p) => p.userId),
+  });
 
-    const choiceTimer = setTimeout(() => {
+  // ── Called-Joker choice phase (15s, hands off if the winner drops) ────────
+  promptJokerChooser(io, room, winnerUserId);
+}
+
+function promptJokerChooser(io: Server, room: GameRoom, preferredUserId: string): void {
+  const prev = jokerChoiceTimers.get(room.id);
+  if (prev) clearTimeout(prev);
+  clearJokerPoll(room.id);
+
+  const tried = new Set<string>();
+  const isConnected = (p: { socketId: string }) => io.sockets.sockets.has(p.socketId);
+  const offer = (): void => {
+    const n = room.players.length;
+    const start = Math.max(0, room.players.findIndex((p) => p.userId === preferredUserId));
+    for (let i = 0; i < n; i++) {
+      const p = room.players[(start + i) % n];
+      if (!p || tried.has(p.userId) || !isConnected(p)) continue;
+      tried.add(p.userId);
+      room.jokerChooserUserId = p.userId;
+      io.to(p.socketId).emit("choose_called_joker_prompt", {
+        message: "Choose Called Joker rule for the next match (15s or defaults to SAME).",
+        options: Object.values(CalledJokerRule),
+      });
+      return;
+    }
+    room.jokerChooserUserId = null;
+  };
+  offer();
+
+  jokerPollers.set(
+    room.id,
+    setInterval(() => {
+      const cur = room.players.find((p) => p.userId === room.jokerChooserUserId);
+      if (!cur || !isConnected(cur)) offer();
+    }, 1000)
+  );
+  jokerChoiceTimers.set(
+    room.id,
+    setTimeout(() => {
       jokerChoiceTimers.delete(room.id);
-      // Default to SAME if no choice made
+      clearJokerPoll(room.id);
+      room.jokerChooserUserId = null;
       room.nextCalledJokerRule = CalledJokerRule.SAME;
-    }, 15000);
-    jokerChoiceTimers.set(room.id, choiceTimer);
-  }
+      io.to(room.id).emit("called_joker_chosen", { rule: CalledJokerRule.SAME });
+    }, 15000)
+  );
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -922,6 +1021,7 @@ function clearRule17Timer(roomId: string): void {
 function sendGameState(io: Server, room: GameRoom): void {
   const game = room.activeGame;
   if (!game) return;
+  matchPersistence.saveSnapshot(room).catch((err) => console.error("[SnapshotError]", err));
 
   const publicPlayers: PublicPlayerView[] = game.players.map((p) => ({
     userId: p.userId,
@@ -967,4 +1067,15 @@ function sendGameState(io: Server, room: GameRoom): void {
       });
     }
   }
+}
+
+/** Boot-time recovery: rebuild IN_PROGRESS matches from snapshots and resume their turn timers. */
+export async function recoverActiveMatches(io: Server): Promise<number> {
+  const snaps = await matchPersistence.loadActiveSnapshots();
+  for (const { meta, game } of snaps) {
+    const room = roomManager.restoreRoom(meta, game);
+    resetTurnTimer(io, room);
+  }
+  if (snaps.length) console.log(`[Recovery] Restored ${snaps.length} active match(es)`);
+  return snaps.length;
 }

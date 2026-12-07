@@ -1,11 +1,13 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import Link from "next/link";
 import { useGameStore } from "../lib/store";
 import { getSocket } from "../lib/socket";
 import type { StakeAmount } from "@conquor/shared";
 import { triggerHaptic } from "../lib/telegram";
-import { Wallet, Play, Plus, Users, Shield, BookOpen, Eye, Gift, Copy, Check } from "lucide-react";
+import { getLang, setLang, t, type Lang } from "../lib/i18n";
+import { Wallet, Play, Users, Shield, BookOpen, Eye, Gift, Copy, Check } from "lucide-react";
 import { WalletModal } from "./WalletModal";
 import { InstructionsModal } from "./InstructionsModal";
 import { AdminModal } from "./AdminModal";
@@ -35,6 +37,18 @@ export const LobbyView: React.FC = () => {
     earnedRewards: number;
   } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [lang, setLangState] = useState<Lang>("en");
+
+  useEffect(() => {
+    setLangState(getLang());
+  }, []);
+
+  const toggleLanguage = () => {
+    const next: Lang = lang === "en" ? "am" : "en";
+    setLang(next);
+    setLangState(next);
+    triggerHaptic("light");
+  };
 
   const STAKES: StakeAmount[] = [50, 100, 200, 500];
 
@@ -175,6 +189,14 @@ export const LobbyView: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              onClick={toggleLanguage}
+              className="px-2 py-1 rounded-full bg-neutral-900 border border-neutral-700 hover:border-yellow-400/50 text-[10px] font-bold text-neutral-300 hover:text-yellow-400 transition"
+              title="Switch Language (English / አማርኛ)"
+            >
+              {lang === "en" ? "አማ" : "EN"}
+            </button>
+
             {/* Rules / Guide Button */}
             <button
               onClick={() => {
@@ -366,6 +388,21 @@ export const LobbyView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Quick Navigation Strip to Dedicated App Pages */}
+      <nav className="flex flex-wrap justify-center gap-x-3 gap-y-1.5 text-[11px] text-neutral-400 mb-4 px-2">
+        <Link href="/profile" className="hover:text-yellow-400 transition">{t("profile", lang)}</Link>
+        <Link href="/leaderboard" className="hover:text-yellow-400 transition">{t("leaderboard", lang)}</Link>
+        <Link href="/transactions" className="hover:text-yellow-400 transition">{t("history", lang)}</Link>
+        <Link href="/referrals" className="hover:text-yellow-400 transition">{t("referrals", lang)}</Link>
+        <Link href="/notifications" className="hover:text-yellow-400 transition">{t("alerts", lang)}</Link>
+        <Link href="/support" className="hover:text-yellow-400 transition">{t("support", lang)}</Link>
+        <Link href="/verify" className="hover:text-yellow-400 transition">{t("verify", lang)}</Link>
+        <Link href="/legal/terms" className="hover:text-yellow-400 transition">{t("terms", lang)}</Link>
+        {user?.isAdmin && (
+          <Link href="/admin" className="text-red-400 font-bold hover:text-red-300 transition">{t("admin", lang)}</Link>
+        )}
+      </nav>
 
       {/* Footer Info */}
       <footer className="text-center text-[10px] text-neutral-500 pt-4 border-t border-neutral-800">

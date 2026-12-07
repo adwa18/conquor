@@ -100,7 +100,10 @@ export const useGameStore = create<GameStore>((set) => ({
   user: null,
   token: null,
   balance: 1000, // Default preview balance
-  setUser: (user, token) => set({ user, token }),
+  setUser: (user, token) => {
+    try { token ? sessionStorage.setItem("cq_token", token) : sessionStorage.removeItem("cq_token"); } catch {}
+    set({ user, token });
+  },
   setBalance: (balance) => set({ balance }),
 
   isSpectator: false,
